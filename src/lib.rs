@@ -493,6 +493,38 @@ enum YmcCommands {
         #[arg(long)]
         install: bool,
     },
+    /// Push compiled classes of workspace modules into a running remote JVM (hot reload)
+    Push {
+        /// Module names to push (built first unless --no-build)
+        modules: Vec<String>,
+        /// Target name from ym.json `push` (default: the only one configured)
+        #[arg(long)]
+        target: Option<String>,
+        /// Push every module with uncommitted or unpushed changes
+        #[arg(long)]
+        changed: bool,
+        /// Push the existing out/classes without building
+        #[arg(long)]
+        no_build: bool,
+        /// Push only src/main/resources/graphql (no classes, no build)
+        #[arg(long)]
+        resources_only: bool,
+        /// Ignore the commit-ancestry and version guards
+        #[arg(long)]
+        force: bool,
+        /// Show what would be pushed without building or pushing
+        #[arg(long)]
+        dry_run: bool,
+        /// Print the agent's status and exit
+        #[arg(long)]
+        status: bool,
+        /// Revert every patch on the remote JVM and exit
+        #[arg(long)]
+        revert: bool,
+        /// Ask the agent to install the framework hook class and exit
+        #[arg(long, value_name = "CLASS")]
+        install_hook: Option<String>,
+    },
 }
 
 // ============================================================
@@ -653,7 +685,7 @@ fn run_script_external(args: &[String]) -> Result<()> {
         }
         None => {
             // Fallback: delegate known ymc commands so they work without scripts
-            let ymc_commands = ["build", "dev", "test", "idea", "vscode", "native"];
+            let ymc_commands = ["build", "dev", "test", "idea", "vscode", "native", "push"];
             if ymc_commands.contains(&name.as_str()) {
                 let mut ymc_args = vec![name.clone()];
                 ymc_args.extend(args.iter().skip(1).cloned());
@@ -781,6 +813,7 @@ fn dispatch_ymc(cli: YmcCli) -> Result<()> {
             YmcCommands::Idea { .. } => "generating IDEA project...",
             YmcCommands::Vscode { .. } => "generating VSCode settings...",
             YmcCommands::Native { .. } => "compiling native binary...",
+            YmcCommands::Push { .. } => "pushing to remote JVM...",
         };
         print_version_banner(context);
     }
@@ -829,6 +862,11 @@ fn dispatch_ymc(cli: YmcCli) -> Result<()> {
         }
         YmcCommands::Idea { target, sources, json } => commands::idea::execute(target, sources, json),
         YmcCommands::Vscode { target } => commands::vscode::execute(target),
+        YmcCommands::Push {
+            modules, target, changed, no_build, resources_only, force, dry_run, status, revert, install_hook,
+        } => commands::push::execute(commands::push::PushArgs {
+            modules, target, changed, no_build, resources_only, force, dry_run, status, revert, install_hook,
+        }),
         YmcCommands::Native { docker, out, platform, install } => commands::native_cmd::execute(docker, out, platform, install),
     }
 }

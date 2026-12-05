@@ -12,6 +12,7 @@ pub mod login;
 pub mod migrate;
 pub mod prepare;
 pub mod publish;
+pub mod push;
 pub mod remove;
 pub mod native_cmd;
 pub mod test_cmd;

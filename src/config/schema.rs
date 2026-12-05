@@ -400,6 +400,44 @@ pub struct YmConfig {
     /// Native image configuration
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native: Option<NativeConfig>,
+
+    /// Remote JVMs `ymc push` can hot-reload into, by name (ADR-029)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub push: Option<BTreeMap<String, PushTarget>>,
+}
+
+/// A running JVM that carries a hot-reload agent, reachable over ssh (ADR-029). Connection
+/// endpoints may reference `${env.VAR}` so the repository never holds hosts or ports; a password,
+/// when one is needed, travels only through the `SSHPASS` environment variable (`sshpass -e`).
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PushTarget {
+    /// `user@host` or an ssh alias from `~/.ssh/config`
+    pub ssh: String,
+    /// ssh port when not part of the alias
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<String>,
+    /// Docker container running the JVM
+    pub container: String,
+    /// Host path of the agent root (holds `inbox/`, `override/`, ...)
+    pub volume: String,
+    /// Docker network whose address reaches the agent port; the container's first network otherwise
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    /// TCP port the agent listens on inside the container
+    #[serde(default = "default_agent_port")]
+    pub agent_port: u16,
+    /// Environment variable in the container naming the commit the JVM was built from
+    #[serde(default = "default_commit_env")]
+    pub commit_env: String,
+}
+
+fn default_agent_port() -> u16 {
+    9876
+}
+
+fn default_commit_env() -> String {
+    "GIT_COMMIT".to_string()
 }
 
 fn default_group_id() -> String {
