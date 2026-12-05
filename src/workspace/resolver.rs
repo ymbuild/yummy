@@ -473,6 +473,15 @@ pub fn resolve_no_download(
 /// - `resolutions`: forced version overrides (always win, like enforcedPlatform)
 /// - `constraints`: BOM managed versions ("at least this version", like platform())
 ///   Only applies to deps already in the tree. Higher transitive version wins over constraint.
+/// `YM_TRACE_RESOLVE=1` prints one line per resolution phase to stderr: where a per-module
+/// resolution spends its time (lockfile fast path, sha1 validation, slow-path BFS). Diagnostic
+/// only; off, it costs one environment lookup per process.
+pub fn resolve_trace_enabled() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("YM_TRACE_RESOLVE").is_some());
+    *ENABLED
+}
+
 fn resolve_inner(
     dependencies: &BTreeMap<String, String>,
     cache_dir: &Path,
@@ -485,12 +494,17 @@ fn resolve_inner(
     download: bool,
 ) -> Result<Vec<PathBuf>> {
     let exclusion_set: HashSet<String> = exclusions.iter().cloned().collect();
+    let trace = resolve_trace_enabled();
+    let fast_start = std::time::Instant::now();
     // Fast path: try to resolve entirely from lock file + local cache.
     // Sha1 remote validation only runs when network is allowed (i.e. the
     // caller would otherwise download on miss). `resolve_no_download`
     // callers (e.g. `ym idea --json`) skip validation for zero-network use.
     if resolutions.is_empty() {
         if let Some(jars) = try_resolve_from_lock(dependencies, cache_dir, lock, &exclusion_set, resolutions, registries, download)? {
+            if trace {
+                eprintln!("[trace] resolve_inner tid={:?} fast_path=hit ms={} jars={}", std::thread::current().id(), fast_start.elapsed().as_millis(), jars.len());
+            }
             return Ok(jars);
         }
     } else {
@@ -502,8 +516,14 @@ fn resolve_inner(
             }
         }
         if let Some(jars) = try_resolve_from_lock(&resolved_deps, cache_dir, lock, &exclusion_set, resolutions, registries, download)? {
+            if trace {
+                eprintln!("[trace] resolve_inner tid={:?} fast_path=hit ms={} jars={}", std::thread::current().id(), fast_start.elapsed().as_millis(), jars.len());
+            }
             return Ok(jars);
         }
+    }
+    if trace {
+        eprintln!("[trace] resolve_inner tid={:?} fast_path=miss fast_ms={} deps={} lock_entries={} -> slow path", std::thread::current().id(), fast_start.elapsed().as_millis(), dependencies.len(), lock.dependencies.len());
     }
 
     // Slow path: resolve from network
@@ -534,7 +554,7 @@ fn resolve_inner(
     let mut depth_map: HashMap<String, usize> = HashMap::new();
 
     // In-memory POM cache to avoid re-parsing the same POM
-    let pom_cache = PomCache::new();
+    let pom_cache = PomCache::shared();
     // ADR-021: collect every POM fetch/parse failure across all par_iter
     // workers so we can fail-loud with the full list at end-of-BFS instead
     // of silently swallowing them into empty dep lists (the root of the
@@ -628,7 +648,7 @@ fn resolve_inner(
                     // and let the BFS end-of-loop check fail-loud with the
                     // full list.
                     let transitive = match resolve_transitive_cached(
-                        &client, coord, cache_dir, registries, Some(&pom_cache),
+                        &client, coord, cache_dir, registries, Some(pom_cache),
                     ) {
                         Ok(t) => t,
                         Err(e) => {
@@ -1161,13 +1181,24 @@ fn try_resolve_from_lock(
         let jar_path = coord.jar_path(cache_dir);
         let pom_only = is_pom_only_cached(&jar_path);
         if !jar_path.exists() && !pom_only {
+            if resolve_trace_enabled() {
+                eprintln!("[trace] fast-path miss: jar not cached {}", key);
+            }
             return Ok(None); // Cache miss
         }
 
-        // Check lock file entry exists
+        // Check lock file entry exists. The lock holds the versions the workspace-level
+        // resolution arbitrated without plugin BOM constraints, so a declared version that is not
+        // in it must go through the slow path, which applies the constraints; following the
+        // lock's winner for the GA instead was tried and regressed the fat jar to pre-BOM versions.
         let locked = match lock.dependencies.get(&key) {
             Some(locked) => locked,
-            None => return Ok(None),
+            None => {
+                if resolve_trace_enabled() {
+                    eprintln!("[trace] fast-path miss: no lock entry for {}", key);
+                }
+                return Ok(None);
+            }
         };
 
         if !pom_only {
@@ -1285,6 +1316,20 @@ impl PomCache {
         }
     }
 
+    /// One parsed-POM cache for the whole process. Each resolution used to start with an empty
+    /// one and re-read the on-disk entries (plus a sha256 of every raw .pom) for the same few
+    /// hundred artifacts; a fat-jar build resolves every module of its closure, so that work was
+    /// repeated 662 times (ADR-027). A process sees one registry snapshot, and
+    /// purge_artifact_cache evicts the entry when a republished artifact is re-fetched.
+    fn shared() -> &'static PomCache {
+        static SHARED: std::sync::LazyLock<PomCache> = std::sync::LazyLock::new(PomCache::new);
+        &SHARED
+    }
+
+    fn remove(&self, key: &str) {
+        self.entries.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(key);
+    }
+
     fn get(&self, key: &str) -> Option<Vec<MavenCoord>> {
         let entries = self.entries.lock().unwrap();
         entries.get(key).map(|v| {
@@ -1341,6 +1386,7 @@ const POM_CACHE_SCHEMA_VERSION: u8 = 2;
 /// is detected (ADR-017 fix ②) so the slow path re-resolves it cache-cold
 /// rather than reading the stale `.pom` straight back.
 fn purge_artifact_cache(coord: &MavenCoord, cache_dir: &Path) {
+    PomCache::shared().remove(&coord.versioned_key());
     let _ = std::fs::remove_file(coord.jar_path(cache_dir));
     let _ = std::fs::remove_file(coord.pom_path(cache_dir));
     let pom_cache_file = crate::config::pom_cache_dir()
@@ -2354,6 +2400,13 @@ fn sha1_validation_memo_key(target: &ValidationTarget) -> String {
 fn validate_sha1_remote(targets: &[ValidationTarget], cache_dir: &Path) -> Vec<MavenCoord> {
     use rayon::prelude::*;
 
+    // One validation round at a time. Resolutions running in parallel (the per-module loop of a
+    // fat-jar build) ask about the same artifacts; the first caller fetches, the others wait here
+    // and then find everything in SHA1_VALIDATED. Without the gate the first wave multiplied the
+    // requests by the number of threads (16 x 480 on jarvis-resource) before the memo had an entry.
+    static SHA1_VALIDATION_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _gate = SHA1_VALIDATION_GATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+
     let pending: Vec<&ValidationTarget> = {
         let validated = SHA1_VALIDATED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         targets.iter().filter(|t| !validated.contains(&sha1_validation_memo_key(t))).collect()
@@ -2361,6 +2414,7 @@ fn validate_sha1_remote(targets: &[ValidationTarget], cache_dir: &Path) -> Vec<M
     if pending.is_empty() {
         return Vec::new();
     }
+    let validation_start = std::time::Instant::now();
 
     let client = sha1_validation_client();
     let pool = network_io_pool();
@@ -2423,6 +2477,13 @@ fn validate_sha1_remote(targets: &[ValidationTarget], cache_dir: &Path) -> Vec<M
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .extend(settled);
+    if resolve_trace_enabled() {
+        eprintln!(
+            "[trace] sha1 tid={:?} targets={} pending={} ms={} mismatched={} network_errors={}",
+            std::thread::current().id(), targets.len(), pending.len(),
+            validation_start.elapsed().as_millis(), mismatched.len(), network_errors
+        );
+    }
 
     if !mismatched.is_empty() {
         return mismatched;

@@ -79,11 +79,14 @@ static STRICT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
 /// Frozen-lockfile mode: fail if ym-lock.json is missing or out of sync with ym.json
 static FROZEN_LOCKFILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Set the number of parallel compilation threads.
+/// Set the number of parallel compilation threads. The pool's threads get 16 MiB stacks: with
+/// few threads, nested parallel iterators run inline and the resolver's slow path overflowed the
+/// 2 MiB default (`--parallel 1` on a 662-module closure aborted with a stack overflow).
 pub fn set_parallelism(threads: usize) {
     let threads = threads.max(1);
     let _ = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
+        .stack_size(16 * 1024 * 1024)
         .build_global();
 }
 
@@ -1034,11 +1037,12 @@ fn build_workspace(root: &Path, root_cfg: &YmConfig, targets: &[String], package
             );
             all_deps.extend(thin_jars);
 
-            // Resolve every closure module's external Maven deps (compile + runtime scope). Each call
-            // walks that module's POM tree from the local caches, which takes a few hundred
-            // milliseconds; done one module after another this was the longest stretch of a
-            // fat-jar build with several hundred modules, so the modules are resolved on the rayon
-            // pool. Order does not matter: all_deps is sorted and deduplicated below.
+            // Resolve every closure module's external Maven deps (compile + runtime scope) on the
+            // rayon pool. Order does not matter: all_deps is sorted and deduplicated below. The
+            // per-module results are kept (rather than one merged resolution) because
+            // dedup_jars_by_artifact picks the BOM-managed version among the candidates the modules
+            // produce, which a single pass cannot reproduce; the per-call cost is kept low by the
+            // process-wide POM cache in the resolver (ADR-027).
             let resolve_start = Instant::now();
             crate::RESOLVER_QUIET.store(true, std::sync::atomic::Ordering::Relaxed);
             let module_jars = closure
@@ -2137,7 +2141,28 @@ fn resolve_plugin_classpath(project: &Path, cfg: &YmConfig) -> Result<String> {
 /// Scan all yummy-plugin JARs in Maven cache for `dependencyManagement` declarations.
 /// Downloads BOM POMs and extracts managed versions.
 /// Plugin version is used as BOM version (e.g., yummy-plugin-spring-boot:4.0.3 → spring-boot-dependencies:4.0.3).
+///
+/// The result depends only on the plugin jars in the cache and on the registries used to fetch
+/// imported BOMs, so it is computed once per process and registry set: parsing the Spring Boot
+/// BOM tree (1766 constraints) took about 50 ms per call, and a fat-jar build asks for it once per
+/// module of the closure (ADR-027).
 pub fn collect_plugin_managed_versions(project: &Path, cfg: &YmConfig) -> Result<std::collections::BTreeMap<String, String>> {
+    use std::sync::Mutex;
+    static MANAGED_BY_REGISTRIES: std::sync::LazyLock<Mutex<std::collections::HashMap<String, std::collections::BTreeMap<String, String>>>> =
+        std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+    let registries_key = cfg.registry_entries().iter().map(|entry| entry.url.clone()).collect::<Vec<_>>().join("\n");
+    if let Some(managed) = MANAGED_BY_REGISTRIES.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&registries_key) {
+        return Ok(managed.clone());
+    }
+    let managed = collect_plugin_managed_versions_uncached(project, cfg)?;
+    MANAGED_BY_REGISTRIES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(registries_key, managed.clone());
+    Ok(managed)
+}
+
+fn collect_plugin_managed_versions_uncached(project: &Path, cfg: &YmConfig) -> Result<std::collections::BTreeMap<String, String>> {
     use std::sync::Mutex;
     static LOGGED_BOMS: std::sync::LazyLock<Mutex<std::collections::HashSet<String>>> =
         std::sync::LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
@@ -2414,6 +2439,8 @@ fn load_packaging_fingerprints(project: &Path) -> std::collections::HashMap<Stri
 /// ADR-020.
 pub fn resolve_deps_with_scopes(project: &Path, cfg: &YmConfig, scopes: &[&str]) -> Result<Vec<PathBuf>> {
     use crate::workspace::resolver::RegistryEntry;
+    let trace = crate::workspace::resolver::resolve_trace_enabled();
+    let trace_start = Instant::now();
     let mut registries: Vec<RegistryEntry> = Vec::new();
     let mut resolutions = cfg.resolved_resolutions(cfg);
 
@@ -2421,6 +2448,7 @@ pub fn resolve_deps_with_scopes(project: &Path, cfg: &YmConfig, scopes: &[&str])
     // Unlike resolutions (forced), constraints only upgrade versions, never downgrade.
     // Artifacts not in the dependency tree are ignored (constraints don't introduce new deps).
     let constraints = collect_plugin_managed_versions(project, cfg).unwrap_or_default();
+    let bom_ms = trace_start.elapsed().as_millis();
 
     // Resolve deps: if inside a workspace, resolve { workspace = true } from root
     let deps = if let Some(ws_root) = config::find_workspace_root(project) {
@@ -2470,7 +2498,9 @@ pub fn resolve_deps_with_scopes(project: &Path, cfg: &YmConfig, scopes: &[&str])
         return Ok(vec![]);
     }
 
+    let lock_start = Instant::now();
     let mut resolved = config::load_lockfile_checked(project, cfg)?;
+    let lock_ms = lock_start.elapsed().as_millis();
     let mut exclusions = cfg.exclusions.as_ref().cloned().unwrap_or_default();
     exclusions.extend(cfg.per_dependency_exclusions());
     exclusions.extend(cfg.resolved_exclusions());
@@ -2488,12 +2518,16 @@ pub fn resolve_deps_with_scopes(project: &Path, cfg: &YmConfig, scopes: &[&str])
     // Build dep_scopes: map each direct dep's GA to its declared scope
     let dep_scopes = build_dep_scope_map(cfg, scopes);
 
+    let resolve_start = Instant::now();
     let jars = crate::workspace::resolver::resolve_and_download_with_constraints(
         &deps, &cache, &mut resolved, &registries, &exclusions, &resolutions, &constraints, &dep_scopes,
     )?;
+    let resolve_ms = resolve_start.elapsed().as_millis();
 
     // Filter out JARs whose transitive scope doesn't match requested scopes
+    let filter_start = Instant::now();
     let mut filtered = filter_jars_by_scope(&resolved, &jars, &cache, scopes);
+    let filter_ms = filter_start.elapsed().as_millis();
 
     // Add URL/Git dependencies (they don't have Maven scope tracking,
     // so include them if compile scope is requested)
@@ -2501,6 +2535,14 @@ pub fn resolve_deps_with_scopes(project: &Path, cfg: &YmConfig, scopes: &[&str])
         filtered.extend(resolve_url_deps(cfg, &cache)?);
         filtered.extend(resolve_git_deps(cfg, &cache)?);
         filtered.extend(resolve_lib_dirs(project, cfg));
+    }
+
+    if trace {
+        eprintln!(
+            "[trace] resolve_deps_with_scopes {} tid={:?} total={}ms bom={}ms lock={}ms resolve={}ms filter={}ms deps={} jars={}",
+            cfg.name, std::thread::current().id(), trace_start.elapsed().as_millis(),
+            bom_ms, lock_ms, resolve_ms, filter_ms, deps.len(), filtered.len()
+        );
     }
 
     Ok(filtered)
