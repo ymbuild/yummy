@@ -42,6 +42,14 @@ pub struct CompileConfig {
     pub annotation_processors: Vec<PathBuf>,
     pub lint: Vec<String>,
     pub extra_args: Vec<String>,
+    /// Content identity of what the module compiles against: the ABI hashes of the workspace
+    /// modules on its classpath plus the checksums of its Maven jars. The build manifest records
+    /// it, and a module whose digest differs from the recorded one is recompiled in full even
+    /// though none of its own sources changed: after an upstream signature change its existing
+    /// .class files still call the old descriptor, and both the "up to date" fast path and the
+    /// per-module build cache would otherwise hand that stale bytecode back. None skips the check
+    /// (single-project builds, where the classpath is only Maven jars).
+    pub dependency_digest: Option<String>,
 }
 
 /// Colorize javac compiler error output for better readability

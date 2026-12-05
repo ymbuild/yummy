@@ -484,6 +484,16 @@ pub fn incremental_compile(
     let fp_dir = fingerprint_dir_for(cache_dir, &config.output_dir);
     let mut fingerprints = Fingerprints::load(&fp_dir);
     let (changed, all_files) = fingerprints.get_changed_files(&config.source_dirs)?;
+    let manifest = BuildManifest::load(&fp_dir);
+
+    // What the module compiles against may have changed although its own sources did not: an
+    // upstream module changed a signature, or a Maven jar was republished under the same version.
+    // The existing .class files then call descriptors that no longer exist, so neither the manifest
+    // fast path nor the per-module build cache may hand them back; the module is recompiled in
+    // full. The manifest records the digest of the previous build; a manifest without one (written
+    // by an older ym) counts as changed.
+    let dependencies_changed = config.dependency_digest.is_some()
+        && manifest.as_ref().and_then(|m| m.dependency_digest.as_deref()) != config.dependency_digest.as_deref();
 
     // ADR-014: manifest fast-path. If the previous build wrote a completion
     // manifest AND every recorded class file still exists AND the source set
@@ -494,8 +504,8 @@ pub fn incremental_compile(
     // can't be fooled by resource files in output_dir, fingerprint residue
     // after `rm -rf out`, or any other shared-state pollution that the
     // ADR-013 has_classes heuristic still requires careful guarding against.
-    if !all_files.is_empty() && changed.is_empty() {
-        if let Some(manifest) = BuildManifest::load(&fp_dir) {
+    if !all_files.is_empty() && changed.is_empty() && !dependencies_changed {
+        if let Some(manifest) = &manifest {
             if manifest.is_consistent_with(&all_files, &config.output_dir) {
                 return Ok(super::CompileResult {
                     success: true,
@@ -562,12 +572,16 @@ pub fn incremental_compile(
             if let Some(result) = try_restore_build_cache(config, &all_files, &mut fingerprints, &fp_dir)? {
                 // ADR-014: cache restore succeeded — record the resulting state as a
                 // valid completed build so the next call hits the manifest fast-path.
-                if let Err(e) = BuildManifest::write(&fp_dir, &config.output_dir, &all_files) {
+                if let Err(e) = BuildManifest::write(&fp_dir, &config.output_dir, &all_files, config.dependency_digest.as_deref()) {
                     eprintln!("  Warning: failed to write build manifest after cache restore: {}", e);
                 }
                 return Ok(result);
             }
         }
+        all_files.clone()
+    } else if dependencies_changed {
+        // Every source may reference the changed upstream API; per-file dependency tracking does
+        // not exist here, so the whole module is recompiled.
         all_files.clone()
     } else if changed.is_empty() {
         // Check for missing .class files (e.g. user deleted out/classes/ contents)
@@ -591,7 +605,7 @@ pub fn incremental_compile(
             // the manifest fast-path instead of recomputing this fingerprint
             // walk + missing check (and so a future caller that ONLY trusts
             // the manifest sees the truthful state).
-            if let Err(e) = BuildManifest::write(&fp_dir, &config.output_dir, &all_files) {
+            if let Err(e) = BuildManifest::write(&fp_dir, &config.output_dir, &all_files, config.dependency_digest.as_deref()) {
                 eprintln!("  Warning: failed to write build manifest on up-to-date path: {}", e);
             }
             return Ok(super::CompileResult {
@@ -623,6 +637,7 @@ pub fn incremental_compile(
         annotation_processors: config.annotation_processors.clone(),
         lint: config.lint.clone(),
         extra_args: config.extra_args.clone(),
+        dependency_digest: config.dependency_digest.clone(),
     };
 
     // A full compile regenerates a .class for every current source file. Any
@@ -678,7 +693,7 @@ pub fn incremental_compile(
         // are all coherent — record the completed build state as the LAST
         // step. Next invocation can short-circuit on this manifest without
         // walking output_dir or guessing from fingerprint residue.
-        if let Err(e) = BuildManifest::write(&fp_dir, &config.output_dir, &all_files) {
+        if let Err(e) = BuildManifest::write(&fp_dir, &config.output_dir, &all_files, config.dependency_digest.as_deref()) {
             eprintln!("  Warning: failed to write build manifest: {}", e);
         }
     }
@@ -870,6 +885,10 @@ pub struct BuildManifest {
     pub source_paths: Vec<String>,
     /// Class files produced, paths relative to `output_dir`.
     pub class_paths: Vec<String>,
+    /// Digest of the dependencies the build compiled against (see
+    /// `CompileConfig::dependency_digest`); absent in manifests written before it existed.
+    #[serde(default)]
+    pub dependency_digest: Option<String>,
 }
 
 impl BuildManifest {
@@ -887,7 +906,7 @@ impl BuildManifest {
     /// whatever .class files are currently under `output_dir`. Caller must
     /// only invoke this AFTER a successful compile (full or incremental) so
     /// the on-disk state truly matches the recorded state.
-    pub fn write(fp_dir: &Path, output_dir: &Path, source_files: &[PathBuf]) -> Result<()> {
+    pub fn write(fp_dir: &Path, output_dir: &Path, source_files: &[PathBuf], dependency_digest: Option<&str>) -> Result<()> {
         std::fs::create_dir_all(fp_dir)?;
 
         let source_paths: Vec<String> = {
@@ -917,6 +936,7 @@ impl BuildManifest {
             completed_at: cache_timestamp(),
             source_paths,
             class_paths,
+            dependency_digest: dependency_digest.map(str::to_string),
         };
 
         let final_path = Self::manifest_path(fp_dir);
@@ -1056,6 +1076,12 @@ fn compute_build_cache_key(config: &super::CompileConfig, source_files: &[PathBu
     for p in &cp {
         hasher.update(tag::CP);
         hasher.update(p.as_bytes());
+    }
+    // Classpath content: the paths above stay the same when an upstream module changes a
+    // signature or a jar is republished, the digest does not.
+    if let Some(digest) = &config.dependency_digest {
+        hasher.update(tag::DEP);
+        hasher.update(digest.as_bytes());
     }
 
     feed_compiler_config(&mut hasher, config);
@@ -1459,8 +1485,12 @@ pub fn compute_module_cache_key(input: &ModuleCacheInput) -> String {
     // until resources::sync_resources started pruning). The cache key is
     // source-derived, so a corrected rebuild of the same source hashes to the
     // same key; without a version bump it would keep restoring the poisoned
-    // pre-fix entry.
-    hasher.update(b"v3:");
+    // pre-fix entry. v3 → v4: before dependency_digest, a module whose upstream
+    // changed a signature was reported "up to date" and its stale classes were
+    // saved under the new key, so any v3 entry may hold bytecode calling
+    // descriptors that no longer exist; the key also now covers the transitive
+    // closure instead of the direct dependencies only.
+    hasher.update(b"v4:");
 
     // All input slices are pre-sorted by caller (see ModuleCacheInput doc)
     for (path, hash) in input.source_hashes {
@@ -1795,6 +1825,7 @@ mod tests {
             annotation_processors: vec![],
             lint: vec![],
             extra_args: vec![],
+            dependency_digest: None,
         };
 
         // Seed fingerprints + manifest as the prior build (A + B) left them:
@@ -1807,7 +1838,7 @@ mod tests {
         fp.update_source(&a_java, &a_hash, a_mtime);
         fp.update_source(&b_java, "stale-b-hash", 1);
         fp.save(&fp_dir).unwrap();
-        BuildManifest::write(&fp_dir, &output_dir, &[a_java.clone(), b_java.clone()]).unwrap();
+        BuildManifest::write(&fp_dir, &output_dir, &[a_java.clone(), b_java.clone()], None).unwrap();
 
         let result = incremental_compile(&config, &cache, None).unwrap();
 
@@ -1818,6 +1849,45 @@ mod tests {
         assert!(pkg.join("A.class").exists(), "live class must survive");
         assert!(!pkg.join("B.class").exists(), "orphan primary .class must be pruned");
         assert!(!pkg.join("B$Inner.class").exists(), "orphan nested .class must be pruned");
+    }
+
+    /// path = dependency digest / invariant = a module whose own sources are unchanged is still
+    /// recompiled in full when the digest of what it compiles against differs from the one in its
+    /// manifest, and the manifest then carries the new digest. Before this check an upstream
+    /// signature change left the module "up to date" with bytecode calling the old descriptor.
+    #[test]
+    fn test_dependency_digest_change_forces_full_recompile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        std::fs::create_dir_all(src_dir.join("com/example")).unwrap();
+        std::fs::write(src_dir.join("com/example/A.java"), "package com.example; public class A {}").unwrap();
+        let output_dir = tmp.path().join("out");
+        let cache = tmp.path().join("cache");
+        let config_with = |digest: &str| super::super::CompileConfig {
+            source_dirs: vec![src_dir.clone()],
+            resource_dirs: vec![],
+            output_dir: output_dir.clone(),
+            classpath: vec![],
+            java_version: None,
+            encoding: None,
+            annotation_processors: vec![],
+            lint: vec![],
+            extra_args: vec![],
+            dependency_digest: Some(digest.to_string()),
+        };
+
+        let first = incremental_compile(&config_with("deps-v1"), &cache, None).unwrap();
+        assert_eq!(first.outcome, super::super::CompileOutcome::Compiled(1));
+        let same = incremental_compile(&config_with("deps-v1"), &cache, None).unwrap();
+        assert_eq!(same.outcome, super::super::CompileOutcome::UpToDate, "same sources, same dependencies: fast path");
+
+        let changed = incremental_compile(&config_with("deps-v2"), &cache, None).unwrap();
+        assert_eq!(changed.outcome, super::super::CompileOutcome::Compiled(1),
+            "a changed dependency digest must recompile the module although no source changed");
+        let manifest = BuildManifest::load(&fingerprint_dir_for(&cache, &output_dir)).unwrap();
+        assert_eq!(manifest.dependency_digest.as_deref(), Some("deps-v2"));
+        let settled = incremental_compile(&config_with("deps-v2"), &cache, None).unwrap();
+        assert_eq!(settled.outcome, super::super::CompileOutcome::UpToDate);
     }
 
     #[test]
@@ -2015,6 +2085,7 @@ mod tests {
             annotation_processors: vec![],
             lint: vec![],
             extra_args: vec![],
+            dependency_digest: None,
         };
         let source_files = vec![tmp.path().join("Foo.java")];
         std::fs::write(&source_files[0], "class Foo {}").unwrap();
@@ -2055,6 +2126,7 @@ mod tests {
             annotation_processors: vec![],
             lint: vec![],
             extra_args: vec![],
+            dependency_digest: None,
         };
         let source_files = vec![tmp.path().join("StaleTmp.java")];
         std::fs::write(&source_files[0], "class StaleTmp {}").unwrap();
@@ -2114,6 +2186,7 @@ mod tests {
             annotation_processors: vec![],
             lint: vec![],
             extra_args: vec![],
+            dependency_digest: None,
         };
         let source_files = vec![java_file.clone()];
 
@@ -2165,6 +2238,7 @@ mod tests {
             annotation_processors: vec![],
             lint: vec![],
             extra_args: vec![],
+            dependency_digest: None,
         };
 
         let key_empty = compute_build_cache_key(&base(vec![]), &source_files).unwrap();
@@ -2271,7 +2345,7 @@ mod tests {
             tmp.path().join("com/example/Bar.java"),
         ];
 
-        BuildManifest::write(&fp_dir, &output_dir, &sources).unwrap();
+        BuildManifest::write(&fp_dir, &output_dir, &sources, None).unwrap();
 
         let loaded = BuildManifest::load(&fp_dir).expect("manifest must load");
         assert_eq!(loaded.ym_version, env!("CARGO_PKG_VERSION"));
@@ -2290,7 +2364,7 @@ mod tests {
         let output_dir = tmp.path().join("out");
         std::fs::create_dir_all(&output_dir).unwrap();
 
-        BuildManifest::write(&fp_dir, &output_dir, &[]).unwrap();
+        BuildManifest::write(&fp_dir, &output_dir, &[], None).unwrap();
 
         assert!(fp_dir.join("build-manifest.json").exists(), "manifest must exist");
         assert!(!fp_dir.join("build-manifest.json.tmp").exists(),
@@ -2308,7 +2382,7 @@ mod tests {
             b"\xCA\xFE\xBA\xBE\x00\x00\x00\x42").unwrap();
 
         let sources = vec![tmp.path().join("Foo.java")];
-        BuildManifest::write(&fp_dir, &output_dir, &sources).unwrap();
+        BuildManifest::write(&fp_dir, &output_dir, &sources, None).unwrap();
         let manifest = BuildManifest::load(&fp_dir).unwrap();
 
         assert!(manifest.is_consistent_with(&sources, &output_dir),
@@ -2326,7 +2400,7 @@ mod tests {
             b"\xCA\xFE\xBA\xBE\x00\x00\x00\x42").unwrap();
 
         let sources = vec![tmp.path().join("Foo.java")];
-        BuildManifest::write(&fp_dir, &output_dir, &sources).unwrap();
+        BuildManifest::write(&fp_dir, &output_dir, &sources, None).unwrap();
         let manifest = BuildManifest::load(&fp_dir).unwrap();
 
         // Simulate user `rm -rf out/`: class file vanishes
@@ -2348,7 +2422,7 @@ mod tests {
             b"\xCA\xFE\xBA\xBE\x00\x00\x00\x42").unwrap();
 
         let sources_v1 = vec![tmp.path().join("Foo.java")];
-        BuildManifest::write(&fp_dir, &output_dir, &sources_v1).unwrap();
+        BuildManifest::write(&fp_dir, &output_dir, &sources_v1, None).unwrap();
         let manifest = BuildManifest::load(&fp_dir).unwrap();
 
         // Simulate adding a new .java file
@@ -2449,6 +2523,7 @@ mod tests {
             annotation_processors: vec![],
             lint: vec![],
             extra_args: vec![],
+            dependency_digest: None,
         }
     }
 
@@ -2469,7 +2544,7 @@ mod tests {
         let fp_dir = fingerprint_dir_for(&cache, &output_dir);
 
         let java = seed_prior_build(&src_dir, &output_dir, &fp_dir, "com/example/A.java");
-        BuildManifest::write(&fp_dir, &output_dir, &[java]).unwrap();
+        BuildManifest::write(&fp_dir, &output_dir, &[java], None).unwrap();
 
         let manifest_before = std::fs::read(fp_dir.join(BUILD_MANIFEST_FILE)).unwrap();
         let config = minimal_config(&src_dir, &output_dir);
@@ -2521,7 +2596,7 @@ mod tests {
         fp.save(&fp_dir).unwrap();
 
         // The manifest's recorded source set is [A, B], but B.java does not physically exist
-        BuildManifest::write(&fp_dir, &output_dir, &[a, b_phantom.clone()]).unwrap();
+        BuildManifest::write(&fp_dir, &output_dir, &[a, b_phantom.clone()], None).unwrap();
         assert!(!b_phantom.exists());
 
         let config = minimal_config(&src_dir, &output_dir);
@@ -2565,7 +2640,7 @@ mod tests {
         let fp_dir = fingerprint_dir_for(&cache, &output_dir);
 
         let java = seed_prior_build(&src_dir, &output_dir, &fp_dir, "com/example/A.java");
-        BuildManifest::write(&fp_dir, &output_dir, &[java]).unwrap();
+        BuildManifest::write(&fp_dir, &output_dir, &[java], None).unwrap();
 
         // The user externally removes A.class — manifest.class_paths now disagrees with disk
         let a_class = output_dir.join("com/example/A.class");

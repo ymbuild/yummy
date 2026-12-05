@@ -778,8 +778,15 @@ fn build_workspace(root: &Path, root_cfg: &YmConfig, targets: &[String], package
                 let mvn_sha256s = maven_sha256_map.get(pkg_name.as_str())
                     .map(|v| v.as_slice()).unwrap_or(&[]);
 
-                // Collect workspace dependency ABI hashes from abi_snapshot
-                let ws_deps = pkg.config.workspace_module_deps();
+                // ABI hashes of every workspace module this one can see at compile time. The
+                // classpath carries the whole transitive closure, not only the declared
+                // dependencies, and sources do reach two hops up (a management-api importing a
+                // -core entity through its -service). Keyed on direct deps alone, a signature
+                // change in such a module left this module's cached classes in place with the old
+                // descriptor, and the packaged jar failed at runtime with NoSuchMethodError.
+                let ws_deps: Vec<String> = closure_cache.get(pkg_name.as_str())
+                    .map(|closure| closure.iter().filter(|dep| dep.as_str() != pkg_name.as_str()).cloned().collect())
+                    .unwrap_or_else(|| pkg.config.workspace_module_deps());
                 let mut dep_abi_hashes: Vec<(String, String)> = ws_deps.iter()
                     .filter_map(|dep| {
                         abi_snapshot.get(dep.as_str())
@@ -801,6 +808,7 @@ fn build_workspace(root: &Path, root_cfg: &YmConfig, targets: &[String], package
                     annotation_processors: Vec::new(),
                     lint: module_cfg.compiler.as_ref().and_then(|c| c.lint.clone()).unwrap_or_default(),
                     extra_args: module_cfg.compiler.as_ref().and_then(|c| c.args.clone()).unwrap_or_default(),
+                    dependency_digest: None,
                 };
 
                 let cache_key = compiler::incremental::compute_module_cache_key(
@@ -824,8 +832,20 @@ fn build_workspace(root: &Path, root_cfg: &YmConfig, targets: &[String], package
                     }), std::time::Duration::ZERO, abi_hash);
                 }
 
+                // Identity of the classpath content for the incremental layer: the module cache
+                // key without this module's own sources.
+                let dependency_digest = compiler::incremental::compute_module_cache_key(
+                    &compiler::incremental::ModuleCacheInput {
+                        source_hashes: &[],
+                        dep_abi_hashes: &dep_abi_hashes,
+                        maven_jar_sha256s: mvn_sha256s,
+                        config: &compile_cfg,
+                        ap_jar_sha256s: &[],
+                    },
+                );
+
                 let start = Instant::now();
-                let result = compile_project_with_pool(&pkg.path, &module_cfg, &classpath, worker_pool.as_ref());
+                let result = compile_project_with_pool(&pkg.path, &module_cfg, &classpath, Some(dependency_digest), worker_pool.as_ref());
                 let elapsed = start.elapsed();
 
                 // Prefer ABI hash from compile result (avoids re-reading .class files)
@@ -2839,6 +2859,7 @@ pub fn compile_project(
         annotation_processors: ap_jars,
         lint,
         extra_args,
+        dependency_digest: None,
     };
 
     let custom_res_ext = cfg.compiler.as_ref().and_then(|c| c.resource_extensions.as_ref());
@@ -2857,11 +2878,13 @@ pub fn compile_project(
     incremental::incremental_compile(&compile_cfg, &cache, None)
 }
 
-/// Compile a project using a compiler worker pool (for workspace builds).
+/// Compile a project using a compiler worker pool (for workspace builds). `dependency_digest`
+/// identifies the content of the classpath (see `CompileConfig::dependency_digest`).
 pub fn compile_project_with_pool(
     project: &Path,
     cfg: &YmConfig,
     classpath: &[PathBuf],
+    dependency_digest: Option<String>,
     pool: Option<&compiler::worker::CompilerPool>,
 ) -> Result<compiler::CompileResult> {
     let src = config::source_dir_for(project, cfg);
@@ -2901,6 +2924,7 @@ pub fn compile_project_with_pool(
         annotation_processors: ap_jars,
         lint,
         extra_args,
+        dependency_digest,
     };
 
     let custom_res_ext = cfg.compiler.as_ref().and_then(|c| c.resource_extensions.as_ref());
@@ -3110,6 +3134,7 @@ pub fn compile_project_full(
         annotation_processors: vec![],
         lint: vec![],
         extra_args: vec![],
+        dependency_digest: None,
     };
 
     javac::compile(&compile_cfg)

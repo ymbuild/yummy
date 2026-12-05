@@ -303,6 +303,7 @@ fn run_tests(
         annotation_processors: vec![],
         lint: vec![],
         extra_args: vec![],
+        dependency_digest: None,
     };
 
     let cache = config::cache_dir(project);
@@ -327,6 +328,7 @@ fn run_tests(
             annotation_processors: vec![],
             lint: vec![],
             extra_args: vec![],
+            dependency_digest: None,
         };
 
         let result = crate::compiler::incremental::incremental_compile(&test_compile_cfg, &cache, None)?;
@@ -879,6 +881,7 @@ fn test_workspace(
             annotation_processors: vec![],
             lint: vec![],
             extra_args: vec![],
+            dependency_digest: None,
         };
 
         let ws_cache = config::cache_dir(&target_pkg.path);
