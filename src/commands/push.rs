@@ -219,7 +219,7 @@ struct Remote {
     program: String,
     ssh_args: Vec<String>,
     destination: String,
-    wrapper: tempfile::NamedTempFile,
+    wrapper: tempfile::TempPath,
     target: PushTarget,
 }
 
@@ -267,6 +267,9 @@ impl Remote {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(wrapper.path(), std::fs::Permissions::from_mode(0o700))?;
         }
+        // Keep only the path: a script that is still open for writing cannot be executed
+        // (ETXTBSY), and rsync reports that as an IPC error.
+        let wrapper = wrapper.into_temp_path();
         Ok(Remote { program, ssh_args, destination, wrapper, target: target.clone() })
     }
 
@@ -285,7 +288,7 @@ impl Remote {
 
     fn rsync(&self, local_dir: &Path, remote_dir: &str, exclude: Option<&str>) -> Result<()> {
         let mut command = Command::new("rsync");
-        command.arg("-rlpt").arg("-e").arg(self.wrapper.path());
+        command.arg("-rlpt").arg("-e").arg(&*self.wrapper);
         if let Some(pattern) = exclude {
             command.arg(format!("--exclude={}", pattern));
         }
