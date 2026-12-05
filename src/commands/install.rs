@@ -17,6 +17,7 @@ use console::style;
 use crate::config;
 use crate::config::schema::YmConfig;
 use crate::workspace::graph::WorkspaceGraph;
+use crate::workspace::lock_resolution;
 use crate::workspace::resolver;
 
 pub fn execute() -> Result<()> {
@@ -85,98 +86,21 @@ fn install_workspace(root: &Path, root_cfg: &YmConfig) -> Result<()> {
 
     eprintln!("  Scanning workspace ({} modules)...", packages.len());
 
-    // Mirror build_workspace: validate workspace dep declarations before resolving.
-    for name in &packages {
-        let pkg = ws.get_package(name).unwrap();
-        let errors = pkg.config.validate_workspace_deps(root_cfg);
-        if !errors.is_empty() {
-            for e in &errors {
-                eprintln!(
-                    "{} {}: {}",
-                    style(format!("{:>12}", "error")).red().bold(),
-                    name,
-                    e,
-                );
-            }
-            anyhow::bail!("Invalid workspace dependency declarations in '{}'", name);
-        }
-    }
-
     let dep_start = Instant::now();
-
-    let own_module_deps: std::collections::HashMap<String, std::collections::BTreeMap<String, String>> = packages
-        .iter()
-        .map(|name| {
-            let pkg = ws.get_package(name).unwrap();
-            let mut deps = pkg.config.maven_dependencies_with_root(root_cfg);
-            for (k, v) in root_cfg.resolved_resolutions(root_cfg) {
-                if deps.contains_key(&k) {
-                    deps.insert(k, v);
-                }
-            }
-            (name.clone(), deps)
-        })
-        .collect();
-
     let closure_cache: std::collections::HashMap<String, Vec<String>> = packages
         .iter()
         .map(|name| (name.clone(), ws.transitive_closure(name).unwrap_or_default()))
         .collect();
+    eprintln!("  Resolving dependencies ({} modules)...", packages.len());
 
-    let all_module_deps: Vec<(String, std::collections::BTreeMap<String, String>)> = packages
-        .iter()
-        .map(|name| {
-            let mut deps = own_module_deps.get(name).cloned().unwrap_or_default();
-            if let Some(closure) = closure_cache.get(name) {
-                for ws_dep in closure {
-                    if ws_dep != name {
-                        if let Some(ws_dep_deps) = own_module_deps.get(ws_dep) {
-                            for (k, v) in ws_dep_deps {
-                                deps.entry(k.clone()).or_insert(v.clone());
-                            }
-                        }
-                    }
-                }
-            }
-            (name.clone(), deps)
-        })
-        .collect();
-
-    let unique_artifacts: usize = {
-        let mut set = std::collections::BTreeSet::new();
-        for (_, deps) in &all_module_deps {
-            set.extend(deps.keys().cloned());
-        }
-        set.len()
-    };
-    eprintln!(
-        "  Resolving dependencies ({} modules, {} artifacts)...",
-        packages.len(),
-        unique_artifacts,
-    );
-
-    let cache = config::maven_cache_dir();
-    let mut resolved = config::load_lockfile_checked(root, root_cfg)?;
-    let registries = root_cfg.registry_entries();
-    let mut exclusions = root_cfg.exclusions.as_ref().cloned().unwrap_or_default();
-    exclusions.extend(root_cfg.per_dependency_exclusions());
-    exclusions.extend(root_cfg.resolved_exclusions());
-    let resolutions = root_cfg.resolved_resolutions(root_cfg);
-
-    let _per_module_jars = resolver::resolve_workspace_deps_with_resolutions(
-        &all_module_deps,
-        &cache,
-        &mut resolved,
-        &registries,
-        &exclusions,
-        &resolutions,
-    )?;
-
+    // The one workspace arbitration (ADR-028); `ym install` is its declarative writer.
+    let resolution = lock_resolution::resolve_workspace(root, root_cfg, &ws, &packages, &closure_cache)?;
+    let resolved = resolution.lock;
     config::save_lockfile(root, &resolved)?;
     let dep_time = dep_start.elapsed();
     let total_jars = resolved.dependencies.len();
     println!(
-        "{} dependencies ({} jars) {:>25}ms",
+        "{} dependencies ({} artifacts) {:>20}ms",
         style(format!("{:>12}", "Resolving")).green().bold(),
         total_jars,
         dep_time.as_millis(),

@@ -13,6 +13,7 @@ use crate::jvm;
 use crate::resources;
 use crate::scripts;
 use crate::workspace::graph::WorkspaceGraph;
+use crate::workspace::lock_resolution;
 
 /// Simple spinner that uses raw eprint! — avoids indicatif's ANSI escape issues on WSL 1.
 /// Reads message from global SPINNER_MSG so resolver can update progress in-place.
@@ -308,12 +309,10 @@ fn build_impl(targets: Vec<String>, package: bool, keep_going: bool) -> Result<(
     Ok(())
 }
 
-/// Deduplicate JAR paths by Maven groupId:artifactId.
-/// If BOM constraints specify a version for a GA, use that version.
-/// Otherwise keep the highest version.
+/// Deduplicate JAR paths by Maven groupId:artifactId, keeping the highest version.
 /// Extracts groupId from the cache path structure: `~/.ym/maven/{groupId}/{artifactId}/{version}/`.
 /// For JARs outside the cache (e.g. workspace thin JARs), uses filename as unique key (no dedup).
-fn dedup_jars_by_artifact(jars: Vec<PathBuf>, bom_constraints: &std::collections::BTreeMap<String, String>) -> Vec<PathBuf> {
+fn dedup_jars_by_artifact(jars: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut ga_map: std::collections::HashMap<String, (PathBuf, String)> = std::collections::HashMap::new();
     let mut order: Vec<String> = Vec::new();
     let mut non_cache: Vec<PathBuf> = Vec::new();
@@ -355,33 +354,8 @@ fn dedup_jars_by_artifact(jars: Vec<PathBuf>, bom_constraints: &std::collections
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
 
-        // Check if BOM specifies a version for this GA
-        let bom_version = bom_constraints.get(&ga_key);
-
         if let Some((_, existing_ver)) = ga_map.get(&ga_key) {
-            let should_replace = if let Some(bv) = bom_version {
-                // BOM wins: replace if current version matches BOM but existing doesn't
-                version == *bv && existing_ver != bv
-            } else {
-                // No BOM: keep highest version
-                let parse_ver = |s: &str| -> Vec<i64> {
-                    s.split(|c: char| c == '.' || c == '-')
-                        .map(|seg| seg.parse::<i64>().unwrap_or(0))
-                        .collect()
-                };
-                let va = parse_ver(&version);
-                let vb = parse_ver(existing_ver);
-                let len = va.len().max(vb.len());
-                let mut higher = false;
-                for i in 0..len {
-                    let a = va.get(i).copied().unwrap_or(0);
-                    let b = vb.get(i).copied().unwrap_or(0);
-                    if a > b { higher = true; break; }
-                    if a < b { break; }
-                }
-                higher
-            };
-            if should_replace {
+            if crate::workspace::resolver::version_compare(&version, existing_ver) > 0 {
                 ga_map.insert(ga_key, (jar, version));
             }
         } else {
@@ -470,22 +444,6 @@ fn build_workspace(root: &Path, root_cfg: &YmConfig, targets: &[String], package
 
     spinner.set_message(format!("Scanning workspace ({} modules)...", packages.len()));
 
-    // Validate workspace dependency declarations
-    for name in &packages {
-        let pkg = ws.get_package(name).unwrap();
-        let errors = pkg.config.validate_workspace_deps(root_cfg);
-        if !errors.is_empty() {
-            for e in &errors {
-                eprintln!(
-                    "{} {}: {}",
-                    console::style(format!("{:>12}", "error")).red().bold(),
-                    name, e
-                );
-            }
-            anyhow::bail!("Invalid workspace dependency declarations in '{}'", name);
-        }
-    }
-
     // Pre-warm compiler worker pool in background during dependency resolution.
     // Worker JVM startup (3-5s per worker) overlaps with dep resolution (8s+).
     let pool_size = std::thread::available_parallelism()
@@ -500,53 +458,20 @@ fn build_workspace(root: &Path, root_cfg: &YmConfig, targets: &[String], package
         None
     };
 
-    // Workspace-level dependency resolution
+    // Workspace-level dependency resolution: one arbitration over the whole workspace (ADR-028),
+    // whatever the targets — a build of some modules must compile and package against the same
+    // versions `ym install` records, so the result cannot depend on which target was named.
     let dep_start = Instant::now();
-
-    // Collect each module's own Maven deps
-    let own_module_deps: std::collections::HashMap<String, std::collections::BTreeMap<String, String>> = packages
-        .iter()
-        .map(|name| {
-            let pkg = ws.get_package(name).unwrap();
-            let mut deps = pkg.config.maven_dependencies_with_root(root_cfg);
-            for (k, v) in root_cfg.resolved_resolutions(root_cfg) {
-                if deps.contains_key(&k) {
-                    deps.insert(k, v);
-                }
-            }
-            (name.clone(), deps)
-        })
-        .collect();
+    let mut all_packages = ws.all_packages();
+    all_packages.sort();
 
     // Pre-compute transitive closures for all packages (avoids O(N³) repeated BFS)
-    let closure_cache: std::collections::HashMap<String, Vec<String>> = packages
+    let closure_cache: std::collections::HashMap<String, Vec<String>> = all_packages
         .iter()
         .map(|name| (name.clone(), ws.transitive_closure(name).unwrap_or_default()))
         .collect();
 
-    // Propagate Maven deps from workspace module dependencies (transitive)
-    let all_module_deps: Vec<(String, std::collections::BTreeMap<String, String>)> = packages
-        .iter()
-        .map(|name| {
-            let mut deps = own_module_deps.get(name).cloned().unwrap_or_default();
-            // Walk workspace dep graph to include transitive Maven deps
-            if let Some(closure) = closure_cache.get(name) {
-                for ws_dep in closure {
-                    if ws_dep != name {
-                        if let Some(ws_dep_deps) = own_module_deps.get(ws_dep) {
-                            for (k, v) in ws_dep_deps {
-                                deps.entry(k.clone()).or_insert(v.clone());
-                            }
-                        }
-                    }
-                }
-            }
-            (name.clone(), deps)
-        })
-        .collect();
-
-    let total_deps: usize = all_module_deps.iter().map(|(_, deps)| deps.len()).sum();
-    spinner.set_message(format!("Resolving dependencies ({} modules, {} artifacts)...", packages.len(), total_deps));
+    spinner.set_message(format!("Resolving dependencies ({} modules)...", all_packages.len()));
 
     let cache = config::maven_cache_dir();
 
@@ -569,27 +494,27 @@ fn build_workspace(root: &Path, root_cfg: &YmConfig, targets: &[String], package
         }
     }
 
-    let mut resolved = config::load_lockfile_checked(root, root_cfg)?;
-    let registries = root_cfg.registry_entries();
-    let mut exclusions = root_cfg.exclusions.as_ref().cloned().unwrap_or_default();
-    exclusions.extend(root_cfg.per_dependency_exclusions());
-    exclusions.extend(root_cfg.resolved_exclusions());
-
-    let resolutions = root_cfg.resolved_resolutions(root_cfg);
     // Spinner stays alive during resolve — resolver updates spinner message with progress
     crate::SPINNER_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
-    let per_module_jars = crate::workspace::resolver::resolve_workspace_deps_with_resolutions(
-        &all_module_deps, &cache, &mut resolved, &registries, &exclusions, &resolutions,
-    )?;
+    let resolution = lock_resolution::resolve_workspace(root, root_cfg, &ws, &all_packages, &closure_cache);
     crate::SPINNER_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
     spinner.finish_and_clear();
-    config::save_lockfile(root, &resolved)?;
+    let lock_resolution::WorkspaceResolution { lock: resolved, per_module_jars, stale: lock_stale } = resolution?;
+    // Only a build of the whole workspace may write the lockfile: a build of some targets has
+    // resolved just their closure, and persisting that would truncate the lock (ADR-028).
+    if targets.is_empty() {
+        config::save_lockfile(root, &resolved)?;
+    } else if lock_stale && !crate::is_progress_quiet() {
+        eprintln!(
+            "{} ym-lock.json is out of date and was not updated by this targeted build; run `ym install` to refresh it",
+            style(format!("{:>12}", "warning")).yellow().bold()
+        );
+    }
     let dep_time = dep_start.elapsed();
-    let total_jars: usize = per_module_jars.values().next().map(|v| v.len()).unwrap_or(0);
     println!(
-        "{} dependencies ({} jars) {:>25}ms",
+        "{} dependencies ({} artifacts) {:>20}ms",
         style(format!("{:>12}", "Resolving")).green().bold(),
-        total_jars,
+        resolved.dependencies.len(),
         dep_time.as_millis()
     );
 
@@ -1037,30 +962,13 @@ fn build_workspace(root: &Path, root_cfg: &YmConfig, targets: &[String], package
             );
             all_deps.extend(thin_jars);
 
-            // Resolve every closure module's external Maven deps (compile + runtime scope) on the
-            // rayon pool. Order does not matter: all_deps is sorted and deduplicated below. The
-            // per-module results are kept (rather than one merged resolution) because
-            // dedup_jars_by_artifact picks the BOM-managed version among the candidates the modules
-            // produce, which a single pass cannot reproduce; the per-call cost is kept low by the
-            // process-wide POM cache in the resolver (ADR-027).
+            // The runtime closure is a projection of the lock this build resolved and compiled
+            // against (ADR-028): every jar the compile + runtime declarations of the closure
+            // modules reach, in the versions the one workspace arbitration chose. No per-module
+            // resolver call, no disk lock, no network.
             let resolve_start = Instant::now();
-            crate::RESOLVER_QUIET.store(true, std::sync::atomic::Ordering::Relaxed);
-            let module_jars = closure
-                .par_iter()
-                .map(|pkg_name| {
-                    let p = ws.get_package(pkg_name).unwrap();
-                    resolve_deps_with_scopes(&p.path, &p.config, &["compile", "runtime"])
-                })
-                .collect::<Result<Vec<Vec<PathBuf>>>>();
-            // Also resolve the target app module's own Maven deps
-            let closure_resolution = module_jars.and_then(|module_jars| {
-                let app_jars = resolve_deps_with_scopes(&pkg.path, &pkg.config, &["compile", "runtime"])?;
-                Ok((module_jars, app_jars))
-            });
-            crate::RESOLVER_QUIET.store(false, std::sync::atomic::Ordering::Relaxed);
-            let (module_jars, app_jars) = closure_resolution?;
-            all_deps.extend(module_jars.into_iter().flatten());
-            all_deps.extend(app_jars);
+            let runtime_jars = lock_resolution::runtime_closure_jars(root_cfg, &ws, &closure, &resolved, &cache)?;
+            all_deps.extend(runtime_jars);
             println!(
                 "{} runtime closure of {} modules {:>10}",
                 style(format!("{:>12}", "Resolving")).green().bold(),
@@ -1068,15 +976,11 @@ fn build_workspace(root: &Path, root_cfg: &YmConfig, targets: &[String], package
                 style(format!("{:.0}ms", resolve_start.elapsed().as_millis())).dim()
             );
 
-            // Collect BOM constraints for version selection during dedup
-            let bom_constraints = collect_plugin_managed_versions(&pkg.path, &pkg.config)
-                .unwrap_or_default();
-
-            // Deduplicate: by path first, then by groupId:artifactId
-            // Use BOM-managed version when available, otherwise keep highest version
+            // Deduplicate: by path first, then by groupId:artifactId (highest version wins; one
+            // lock yields one version per artifact, so this only matters for lib-dir jars).
             all_deps.sort();
             all_deps.dedup();
-            all_deps = dedup_jars_by_artifact(all_deps, &bom_constraints);
+            all_deps = dedup_jars_by_artifact(all_deps);
             all_deps.retain(|path| {
                 if path.is_dir() { return true; }
                 let file_name = path.file_name()
@@ -2138,165 +2042,6 @@ fn resolve_plugin_classpath(project: &Path, cfg: &YmConfig) -> Result<String> {
         .join(":"))
 }
 
-/// Scan all yummy-plugin JARs in Maven cache for `dependencyManagement` declarations.
-/// Downloads BOM POMs and extracts managed versions.
-/// Plugin version is used as BOM version (e.g., yummy-plugin-spring-boot:4.0.3 → spring-boot-dependencies:4.0.3).
-///
-/// The result depends only on the plugin jars in the cache and on the registries used to fetch
-/// imported BOMs, so it is computed once per process and registry set: parsing the Spring Boot
-/// BOM tree (1766 constraints) took about 50 ms per call, and a fat-jar build asks for it once per
-/// module of the closure (ADR-027).
-pub fn collect_plugin_managed_versions(project: &Path, cfg: &YmConfig) -> Result<std::collections::BTreeMap<String, String>> {
-    use std::sync::Mutex;
-    static MANAGED_BY_REGISTRIES: std::sync::LazyLock<Mutex<std::collections::HashMap<String, std::collections::BTreeMap<String, String>>>> =
-        std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
-    let registries_key = cfg.registry_entries().iter().map(|entry| entry.url.clone()).collect::<Vec<_>>().join("\n");
-    if let Some(managed) = MANAGED_BY_REGISTRIES.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&registries_key) {
-        return Ok(managed.clone());
-    }
-    let managed = collect_plugin_managed_versions_uncached(project, cfg)?;
-    MANAGED_BY_REGISTRIES
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(registries_key, managed.clone());
-    Ok(managed)
-}
-
-fn collect_plugin_managed_versions_uncached(project: &Path, cfg: &YmConfig) -> Result<std::collections::BTreeMap<String, String>> {
-    use std::sync::Mutex;
-    static LOGGED_BOMS: std::sync::LazyLock<Mutex<std::collections::HashSet<String>>> =
-        std::sync::LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
-
-    let mut managed = std::collections::BTreeMap::new();
-    let cache_dir = config::maven_cache_dir();
-    let plugin_base = cache_dir.join("sh.yummy");
-
-    if !plugin_base.exists() { return Ok(managed); }
-
-    // Scan sh.yummy/<artifact>/<version>/<artifact>-<version>.jar
-    for artifact_dir in std::fs::read_dir(&plugin_base)?.flatten() {
-        let artifact_name = artifact_dir.file_name().to_string_lossy().to_string();
-        if !artifact_name.contains("yummy-plugin") { continue; }
-
-        for version_dir in std::fs::read_dir(artifact_dir.path())?.flatten() {
-            let version = version_dir.file_name().to_string_lossy().to_string();
-            let jar_path = version_dir.path().join(format!("{}-{}.jar", artifact_name, version));
-            if !jar_path.exists() { continue; }
-
-            // Read plugin metadata from JAR
-            let file = match std::fs::File::open(&jar_path) {
-                Ok(f) => f,
-                Err(_) => continue,
-            };
-            let mut archive = match zip::ZipArchive::new(std::io::BufReader::new(file)) {
-                Ok(a) => a,
-                Err(_) => continue,
-            };
-
-            for i in 0..archive.len() {
-                let mut entry = match archive.by_index(i) {
-                    Ok(e) => e,
-                    Err(_) => continue,
-                };
-                let name = entry.name().to_string();
-                if !name.starts_with("META-INF/ym-plugins/") || !name.ends_with(".json") { continue; }
-
-                let mut content = String::new();
-                use std::io::Read;
-                let _ = entry.read_to_string(&mut content);
-
-                // Extract dependencyManagement field (format: "groupId:artifactId" or "groupId:artifactId:version")
-                let dm_coord = extract_json_field(&content, "dependencyManagement");
-                if let Some(bom_ga) = dm_coord {
-                    let bom_parts: Vec<&str> = bom_ga.split(':').collect();
-                    if bom_parts.len() < 2 { continue; }
-
-                    // BOM version: from metadata GAV if present, otherwise use plugin version
-                    let bom_version = if bom_parts.len() >= 3 {
-                        bom_parts[2].to_string()
-                    } else {
-                        version.clone()
-                    };
-
-                    let bom_pom_path = cache_dir
-                        .join(bom_parts[0])
-                        .join(bom_parts[1])
-                        .join(&bom_version)
-                        .join(format!("{}-{}.pom", bom_parts[1], bom_version));
-
-                    // Download BOM POM if not cached
-                    if !bom_pom_path.exists() {
-                        let url = format!(
-                            "https://repo1.maven.org/maven2/{}/{}/{}/{}-{}.pom",
-                            bom_parts[0].replace('.', "/"),
-                            bom_parts[1], bom_version, bom_parts[1], bom_version
-                        );
-                        if let Some(parent) = bom_pom_path.parent() {
-                            let _ = std::fs::create_dir_all(parent);
-                        }
-                        if let Ok(client) = client_for_bom() {
-                            if let Ok(resp) = client.get(&url).send() {
-                                if resp.status().is_success() {
-                                    if let Ok(bytes) = resp.bytes() {
-                                        let _ = std::fs::write(&bom_pom_path, &bytes);
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Parse BOM POM and extract managed versions
-                    if bom_pom_path.exists() {
-                        if let Ok(pom_content) = std::fs::read_to_string(&bom_pom_path) {
-                            if let Ok(doc) = roxmltree::Document::parse(&pom_content) {
-                                let props = crate::workspace::resolver::collect_pom_properties(&doc);
-                                if let Ok(client) = client_for_bom() {
-                                    let bom_managed = crate::workspace::resolver::collect_managed_versions_with_bom(
-                                        &doc, &props, &client, &cache_dir,
-                                        &cfg.registry_entries(), 0,
-                                    );
-                                    for (k, v) in bom_managed {
-                                        managed.entry(k).or_insert(v);
-                                    }
-                                    let bom_key = format!("{}:{}", bom_ga, managed.len());
-                                    if LOGGED_BOMS.lock().unwrap().insert(bom_key) {
-                                        eprintln!(
-                                            "{} Applied {} ({} version constraints)",
-                                            console::style(format!("{:>12}", "BOM")).cyan().bold(),
-                                            bom_ga,
-                                            managed.len()
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(managed)
-}
-
-fn client_for_bom() -> Result<reqwest::blocking::Client> {
-    Ok(reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()?)
-}
-
-fn extract_json_field(json: &str, field: &str) -> Option<String> {
-    let pattern = format!("\"{}\"", field);
-    let idx = json.find(&pattern)?;
-    let rest = &json[idx + pattern.len()..];
-    let colon = rest.find(':')?;
-    let rest = &rest[colon + 1..];
-    let quote_start = rest.find('"')?;
-    let rest = &rest[quote_start + 1..];
-    let quote_end = rest.find('"')?;
-    Some(rest[..quote_end].to_string())
-}
-
 /// Compute a fingerprint for packaging inputs (class files, dependencies, resources, config).
 /// If all inputs are unchanged and the output JAR exists, packaging can be skipped.
 fn compute_packaging_fingerprint(
@@ -2447,7 +2192,7 @@ pub fn resolve_deps_with_scopes(project: &Path, cfg: &YmConfig, scopes: &[&str])
     // Apply BOM managed versions from plugins as constraints ("at least this version").
     // Unlike resolutions (forced), constraints only upgrade versions, never downgrade.
     // Artifacts not in the dependency tree are ignored (constraints don't introduce new deps).
-    let constraints = collect_plugin_managed_versions(project, cfg).unwrap_or_default();
+    let constraints = lock_resolution::plugin_constraints(project, cfg).unwrap_or_default();
     let bom_ms = trace_start.elapsed().as_millis();
 
     // Resolve deps: if inside a workspace, resolve { workspace = true } from root
@@ -2702,7 +2447,7 @@ fn resolve_deps_inner(project: &Path, cfg: &YmConfig, persist: bool) -> Result<V
 
     // Build dep_scopes: map each direct dep's GA to its declared scope (all scopes)
     let dep_scopes = build_dep_scope_map(cfg, &["compile", "provided", "runtime", "test"]);
-    let constraints = collect_plugin_managed_versions(project, cfg).unwrap_or_default();
+    let constraints = lock_resolution::plugin_constraints(project, cfg).unwrap_or_default();
     let jars = crate::workspace::resolver::resolve_and_download_with_constraints(
         &deps, &cache, &mut resolved, &registries, &exclusions, &resolutions, &constraints, &dep_scopes,
     )?;
@@ -3183,7 +2928,7 @@ pub fn compile_project_full(
 }
 
 /// Download URL dependencies and return their JAR paths
-fn resolve_url_deps(cfg: &YmConfig, cache: &Path) -> Result<Vec<PathBuf>> {
+pub(crate) fn resolve_url_deps(cfg: &YmConfig, cache: &Path) -> Result<Vec<PathBuf>> {
     let url_deps = cfg.url_dependencies();
     if url_deps.is_empty() {
         return Ok(vec![]);
@@ -3236,7 +2981,7 @@ fn resolve_url_deps(cfg: &YmConfig, cache: &Path) -> Result<Vec<PathBuf>> {
 }
 
 /// Clone Git dependencies and return their built JAR paths
-fn resolve_git_deps(cfg: &YmConfig, cache: &Path) -> Result<Vec<PathBuf>> {
+pub(crate) fn resolve_git_deps(cfg: &YmConfig, cache: &Path) -> Result<Vec<PathBuf>> {
     let git_deps = cfg.git_dependencies();
     if git_deps.is_empty() {
         return Ok(vec![]);

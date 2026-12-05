@@ -76,7 +76,7 @@ fn platform_classifier() -> &'static str {
 
 /// For each resolved JAR, check if a platform-specific classifier JAR exists
 /// in the same directory and append it to the list.
-fn append_native_jars(jars: &mut Vec<PathBuf>) {
+pub(crate) fn append_native_jars(jars: &mut Vec<PathBuf>) {
     let classifier = platform_classifier();
     if classifier.is_empty() { return; }
 
@@ -346,7 +346,7 @@ fn scope_strength(scope: &str) -> u8 {
 }
 
 /// Return the stronger (lower number) of two scopes.
-fn stronger_scope(a: &str, b: &str) -> String {
+pub(crate) fn stronger_scope(a: &str, b: &str) -> String {
     if scope_strength(a) <= scope_strength(b) { a.to_string() } else { b.to_string() }
 }
 
@@ -1044,8 +1044,10 @@ fn resolve_inner(
         }
     }
 
-    // Insert lock entries only for winner versions; rewrite transitive GAV references
-    // so they point at winners (avoids dangling references in the lock).
+    // Write the winner entries, replacing whatever the lock held for those keys: this resolution's
+    // edges and scope are authoritative for the graph it just computed (ADR-028). Only the
+    // recorded sha256 carries over. Rewrite transitive GAV references so they point at winners
+    // (avoids dangling references in the lock).
     for ga in &ga_order {
         let Some((_, winner_key)) = ga_winners.get(ga) else { continue };
         let raw_deps = dep_map.remove(winner_key).unwrap_or_default();
@@ -1063,8 +1065,9 @@ fn resolve_inner(
             })
             .collect();
         let effective_scope = scope_map.get(winner_key).cloned();
-        lock.dependencies.entry(winner_key.clone()).or_insert(ResolvedDependency {
-            sha256: None,
+        let sha256 = lock.dependencies.get(winner_key).and_then(|entry| entry.sha256.clone());
+        lock.dependencies.insert(winner_key.clone(), ResolvedDependency {
+            sha256,
             dependencies: if normalized_deps.is_empty() {
                 None
             } else {
@@ -1130,7 +1133,9 @@ fn resolve_snapshot_version(
 /// Network errors degrade to cache-only. The source registry for each dep is
 /// computed from `registries` via the same scope-routing rules used during
 /// the original download — no per-dep registry information is stored in lock.
-/// Returns `Ok(None)` if any dep is missing from lock or cache.
+/// A declared version without an entry of its own follows the lock's winner for
+/// that artifact when the winner is at least as new (ADR-028). Returns `Ok(None)`
+/// if any dep is missing from lock or cache.
 fn try_resolve_from_lock(
     dependencies: &BTreeMap<String, String>,
     cache_dir: &Path,
@@ -1156,6 +1161,7 @@ fn try_resolve_from_lock(
     let mut ga_order: Vec<String> = Vec::new();
     let mut visited = HashSet::new();
     let mut queue = VecDeque::new();
+    let winners = lock_winners(lock);
 
     for (coord, version) in dependencies {
         let mc = match MavenCoord::parse(coord, version) {
@@ -1165,11 +1171,34 @@ fn try_resolve_from_lock(
         queue.push_back(mc);
     }
 
-    while let Some(coord) = queue.pop_front() {
-        let ga_key = format!("{}:{}", coord.group_id, coord.artifact_id);
+    while let Some(declared) = queue.pop_front() {
+        let ga_key = format!("{}:{}", declared.group_id, declared.artifact_id);
         if exclusion_set.contains(&ga_key) {
             continue;
         }
+
+        // The lock holds one winner per artifact (ADR-028): a declared version that lost
+        // latest-wins arbitration or was raised by a BOM constraint has no entry of its own, so
+        // follow the winner when it is at least the declared version. A declared version above
+        // the winner means the lock predates the declaration; only the slow path can answer that.
+        // A `resolutions` override must match exactly: the user forced that version.
+        let (coord, locked) = match lock.dependencies.get(&declared.versioned_key()) {
+            Some(locked) => (declared, locked),
+            None => match winners.get(&artifact_key(&declared)) {
+                Some(winner)
+                    if !resolutions.contains_key(&ga_key)
+                        && version_compare(&winner.version, &declared.version) >= 0 =>
+                {
+                    (winner.clone(), &lock.dependencies[&winner.versioned_key()])
+                }
+                _ => {
+                    if resolve_trace_enabled() {
+                        eprintln!("[trace] fast-path miss: no lock entry for {}", declared.versioned_key());
+                    }
+                    return Ok(None);
+                }
+            },
+        };
 
         let key = coord.versioned_key();
         if visited.contains(&key) {
@@ -1186,20 +1215,6 @@ fn try_resolve_from_lock(
             }
             return Ok(None); // Cache miss
         }
-
-        // Check lock file entry exists. The lock holds the versions the workspace-level
-        // resolution arbitrated without plugin BOM constraints, so a declared version that is not
-        // in it must go through the slow path, which applies the constraints; following the
-        // lock's winner for the GA instead was tried and regressed the fat jar to pre-BOM versions.
-        let locked = match lock.dependencies.get(&key) {
-            Some(locked) => locked,
-            None => {
-                if resolve_trace_enabled() {
-                    eprintln!("[trace] fast-path miss: no lock entry for {}", key);
-                }
-                return Ok(None);
-            }
-        };
 
         if !pom_only {
             // Track highest version per GA
@@ -2386,6 +2401,13 @@ fn check_target(
 static SHA1_VALIDATED: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
 
+/// Registries that answered a sha1 probe with a network error in this process. One unreachable
+/// registry is enough evidence: later targets on it are settled as network errors without a
+/// request, so an offline build waits for one round of timeouts instead of one per artifact
+/// (ADR-028: the workspace fast path validates every artifact, 757 on jarvis-resource).
+static OFFLINE_REGISTRIES: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
+
 fn sha1_validation_memo_key(target: &ValidationTarget) -> String {
     format!("{}|{}", target.registry_url, target.coord.versioned_key())
 }
@@ -2447,8 +2469,17 @@ fn validate_sha1_remote(targets: &[ValidationTarget], cache_dir: &Path) -> Vec<M
             .fold(
                 || (Vec::<MavenCoord>::new(), 0usize, Vec::<String>::new()),
                 |(mut m, n, mut settled), t| {
-                    let creds = lookup_creds(&t.registry_url);
-                    match check_target(t, cache_dir, client, creds) {
+                    let registry_offline = OFFLINE_REGISTRIES
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .contains(&t.registry_url);
+                    let outcome = if registry_offline {
+                        Sha1CheckResult::NetworkError
+                    } else {
+                        let creds = lookup_creds(&t.registry_url);
+                        check_target(t, cache_dir, client, creds)
+                    };
+                    match outcome {
                         Sha1CheckResult::Match => {
                             settled.push(sha1_validation_memo_key(t));
                             (m, n, settled)
@@ -2458,6 +2489,10 @@ fn validate_sha1_remote(targets: &[ValidationTarget], cache_dir: &Path) -> Vec<M
                             (m, n, settled)
                         }
                         Sha1CheckResult::NetworkError => {
+                            OFFLINE_REGISTRIES
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .insert(t.registry_url.clone());
                             settled.push(sha1_validation_memo_key(t));
                             (m, n + 1, settled)
                         }
@@ -2871,51 +2906,117 @@ pub fn check_conflicts(lock: &Lockfile) -> Vec<(String, Vec<String>)> {
 }
 
 /// Resolve all Maven dependencies for a workspace at once, then distribute per module.
-/// This avoids redundant POM resolution across modules that share dependencies.
-#[allow(dead_code)]
+/// This avoids redundant POM resolution across modules that share dependencies and is the one
+/// arbitration the lockfile records (ADR-028): `constraints` are the BOMs of the plugins the
+/// workspace declares, `dep_scopes` the strongest scope each artifact is declared with. When two
+/// modules declare the same artifact at different versions the highest one seeds the resolution,
+/// as latest-wins would pick it anyway.
+#[allow(clippy::too_many_arguments)]
 pub fn resolve_workspace_deps(
     all_module_deps: &[(String, BTreeMap<String, String>)],
     cache_dir: &Path,
     lock: &mut Lockfile,
     registries: &[RegistryEntry],
     exclusions: &[String],
-) -> Result<HashMap<String, Vec<PathBuf>>> {
-    resolve_workspace_deps_with_resolutions(all_module_deps, cache_dir, lock, registries, exclusions, &Default::default())
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn resolve_workspace_deps_with_resolutions(
-    all_module_deps: &[(String, BTreeMap<String, String>)],
-    cache_dir: &Path,
-    lock: &mut Lockfile,
-    registries: &[RegistryEntry],
-    exclusions: &[String],
     resolutions: &BTreeMap<String, String>,
+    constraints: &BTreeMap<String, String>,
+    dep_scopes: &HashMap<String, String>,
 ) -> Result<HashMap<String, Vec<PathBuf>>> {
-    // 1. Merge all module deps into a single set (collect all unique coords)
-    let mut merged_deps = BTreeMap::new();
-    for (_name, deps) in all_module_deps {
-        for (coord, version) in deps {
-            merged_deps.entry(coord.clone()).or_insert(version.clone());
-        }
-    }
-
+    let merged_deps = merge_module_declarations(all_module_deps);
     if merged_deps.is_empty() {
         return Ok(all_module_deps.iter().map(|(name, _)| (name.clone(), vec![])).collect());
     }
 
-    // 2. Resolve once for the entire workspace
-    let _all_jars = resolve_and_download_with_resolutions(&merged_deps, cache_dir, lock, registries, exclusions, resolutions)?;
+    let _all_jars = resolve_inner(
+        &merged_deps, cache_dir, lock, registries, exclusions, resolutions, constraints, dep_scopes, true,
+    )?;
 
-    // 3+4. Distribute resolved JARs to per-module sets
     if !crate::is_json_quiet() && console::Term::stderr().is_term() {
         resolver_progress("Distributing dependencies...");
     }
     Ok(distribute_jars_per_module(all_module_deps, cache_dir, lock))
 }
 
+/// Union of every module's declarations, one version per coordinate: the highest declared.
+pub(crate) fn merge_module_declarations(
+    all_module_deps: &[(String, BTreeMap<String, String>)],
+) -> BTreeMap<String, String> {
+    let mut merged: BTreeMap<String, String> = BTreeMap::new();
+    for (_name, deps) in all_module_deps {
+        for (coord, version) in deps {
+            match merged.get(coord) {
+                Some(existing) if version_compare(existing, version) >= 0 => {}
+                _ => {
+                    merged.insert(coord.clone(), version.clone());
+                }
+            }
+        }
+    }
+    merged
+}
+
+/// `groupId:artifactId[:classifier]` — the identity the lock keeps one winner for.
+pub(crate) fn artifact_key(coord: &MavenCoord) -> String {
+    match &coord.classifier {
+        Some(classifier) => format!("{}:{}:{}", coord.group_id, coord.artifact_id, classifier),
+        None => format!("{}:{}", coord.group_id, coord.artifact_id),
+    }
+}
+
+/// The lock's winner per artifact. A lock written before ADR-028 may still hold two versions of
+/// one artifact; the higher one is the winner then, matching latest-wins.
+pub(crate) fn lock_winners(lock: &Lockfile) -> HashMap<String, MavenCoord> {
+    let mut winners: HashMap<String, MavenCoord> = HashMap::new();
+    for key in lock.dependencies.keys() {
+        let Some(coord) = MavenCoord::from_versioned_key(key) else { continue };
+        let artifact = artifact_key(&coord);
+        match winners.get(&artifact) {
+            Some(existing) if version_compare(&existing.version, &coord.version) >= 0 => {}
+            _ => {
+                winners.insert(artifact, coord);
+            }
+        }
+    }
+    winners
+}
+
+/// Drop every lock entry that no declaration reaches. The slow path writes the graph it computed
+/// for the current declarations; entries left over from earlier declarations (removed deps, the
+/// old winner after a bump) would otherwise stay forever and show up as version conflicts.
+pub(crate) fn retain_reachable(lock: &mut Lockfile, declarations: &BTreeMap<String, String>) {
+    let winners = lock_winners(lock);
+    let mut reachable: HashSet<String> = HashSet::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    for (coord, version) in declarations {
+        let Ok(declared) = MavenCoord::parse(coord, version) else { continue };
+        let key = declared.versioned_key();
+        if lock.dependencies.contains_key(&key) {
+            queue.push_back(key);
+        } else if let Some(winner) = winners.get(&artifact_key(&declared)) {
+            queue.push_back(winner.versioned_key());
+        }
+    }
+    while let Some(key) = queue.pop_front() {
+        if !reachable.insert(key.clone()) {
+            continue;
+        }
+        if let Some(dep_keys) = lock.dependencies.get(&key).and_then(|entry| entry.dependencies.as_ref()) {
+            for dep_key in dep_keys {
+                if lock.dependencies.contains_key(dep_key) {
+                    queue.push_back(dep_key.clone());
+                } else if let Some(winner) = MavenCoord::from_versioned_key(dep_key)
+                    .and_then(|coord| winners.get(&artifact_key(&coord)))
+                {
+                    queue.push_back(winner.versioned_key());
+                }
+            }
+        }
+    }
+    lock.dependencies.retain(|key, _| reachable.contains(key));
+}
+
 /// Distribute resolved JARs to per-module sets by BFS through the lock file graph.
-fn distribute_jars_per_module(
+pub(crate) fn distribute_jars_per_module(
     all_module_deps: &[(String, BTreeMap<String, String>)],
     cache_dir: &Path,
     lock: &Lockfile,
@@ -2992,35 +3093,6 @@ fn distribute_jars_per_module(
     }
 
     per_module
-}
-
-/// Workspace-level no-download variant: resolve merged deps from lock + local cache only.
-/// Used by `idea --json` to avoid network I/O.
-pub fn resolve_workspace_deps_no_download(
-    all_module_deps: &[(String, BTreeMap<String, String>)],
-    cache_dir: &Path,
-    lock: &mut Lockfile,
-    registries: &[RegistryEntry],
-    exclusions: &[String],
-    resolutions: &BTreeMap<String, String>,
-) -> Result<HashMap<String, Vec<PathBuf>>> {
-    let mut merged_deps = BTreeMap::new();
-    for (_name, deps) in all_module_deps {
-        for (coord, version) in deps {
-            merged_deps.entry(coord.clone()).or_insert(version.clone());
-        }
-    }
-
-    if merged_deps.is_empty() {
-        return Ok(all_module_deps.iter().map(|(name, _)| (name.clone(), vec![])).collect());
-    }
-
-    // Resolve without downloading (lock + local cache only)
-    let _all_jars = resolve_no_download(
-        &merged_deps, cache_dir, lock, registries, exclusions, resolutions, &HashMap::new(),
-    )?;
-
-    Ok(distribute_jars_per_module(all_module_deps, cache_dir, lock))
 }
 
 /// Search Maven Central for an artifact by keyword
@@ -3711,9 +3783,104 @@ mod tests {
         ];
         let mut lock = Lockfile::default();
         let result = resolve_workspace_deps(
-            &module_deps, Path::new("/tmp/cache"), &mut lock, &[], &[],
+            &module_deps, Path::new("/tmp/cache"), &mut lock, &[], &[], &BTreeMap::new(), &BTreeMap::new(), &HashMap::new(),
         ).unwrap();
         assert_eq!(result.get("mod-a").unwrap().len(), 0);
+    }
+
+    #[test]
+    fn merge_module_declarations_seeds_the_highest_declared_version() {
+        // ADR-028: two modules declaring one artifact at different versions seed latest-wins with
+        // the higher one, whatever the module order.
+        let module_deps: Vec<(String, BTreeMap<String, String>)> = vec![
+            ("mod-a".into(), BTreeMap::from([("g:a".to_string(), "1.0".to_string())])),
+            ("mod-b".into(), BTreeMap::from([("g:a".to_string(), "2.0".to_string()), ("g:b".to_string(), "1.0".to_string())])),
+            ("mod-c".into(), BTreeMap::from([("g:a".to_string(), "1.5".to_string())])),
+        ];
+        let merged = merge_module_declarations(&module_deps);
+        assert_eq!(merged.get("g:a").map(String::as_str), Some("2.0"));
+        assert_eq!(merged.get("g:b").map(String::as_str), Some("1.0"));
+    }
+
+    fn lock_with(entries: &[(&str, &[&str])]) -> Lockfile {
+        let mut lock = Lockfile::default();
+        for (key, deps) in entries {
+            lock.dependencies.insert(key.to_string(), ResolvedDependency {
+                sha256: None,
+                dependencies: if deps.is_empty() { None } else { Some(deps.iter().map(|d| d.to_string()).collect()) },
+                scope: Some("compile".to_string()),
+            });
+        }
+        lock
+    }
+
+    fn touch_jar(cache: &Path, key: &str) {
+        let coord = MavenCoord::from_versioned_key(key).unwrap();
+        let jar = coord.jar_path(cache);
+        std::fs::create_dir_all(jar.parent().unwrap()).unwrap();
+        std::fs::write(&jar, b"jar").unwrap();
+    }
+
+    #[test]
+    fn fast_path_follows_the_lock_winner_when_the_declared_version_is_older() {
+        // ADR-028: the module declares slf4j-api 2.0.17, the workspace arbitration recorded
+        // 2.0.18 as the winner. The fast path answers with the winner instead of missing.
+        let cache = tempfile::tempdir().unwrap();
+        let lock = lock_with(&[
+            ("org.slf4j:slf4j-api:2.0.18", &[]),
+            ("ch.qos.logback:logback-classic:1.5.32", &["org.slf4j:slf4j-api:2.0.18"]),
+        ]);
+        touch_jar(cache.path(), "org.slf4j:slf4j-api:2.0.18");
+        touch_jar(cache.path(), "ch.qos.logback:logback-classic:1.5.32");
+        let declared = BTreeMap::from([
+            ("org.slf4j:slf4j-api".to_string(), "2.0.17".to_string()),
+            ("ch.qos.logback:logback-classic".to_string(), "1.5.32".to_string()),
+        ]);
+        let jars = try_resolve_from_lock(&declared, cache.path(), &lock, &HashSet::new(), &BTreeMap::new(), &[], false)
+            .unwrap()
+            .expect("fast path must hit");
+        let names: Vec<String> = jars.iter().map(|j| j.file_name().unwrap().to_string_lossy().to_string()).collect();
+        assert!(names.contains(&"slf4j-api-2.0.18.jar".to_string()), "winner jar expected, got {:?}", names);
+        assert!(!names.iter().any(|n| n.contains("2.0.17")), "declared loser must not appear, got {:?}", names);
+    }
+
+    #[test]
+    fn fast_path_misses_when_the_declared_version_is_newer_than_the_lock_winner() {
+        // A declaration above the recorded winner means the lock predates the declaration.
+        let cache = tempfile::tempdir().unwrap();
+        let lock = lock_with(&[("org.slf4j:slf4j-api:2.0.18", &[])]);
+        touch_jar(cache.path(), "org.slf4j:slf4j-api:2.0.18");
+        let declared = BTreeMap::from([("org.slf4j:slf4j-api".to_string(), "2.0.19".to_string())]);
+        let hit = try_resolve_from_lock(&declared, cache.path(), &lock, &HashSet::new(), &BTreeMap::new(), &[], false).unwrap();
+        assert!(hit.is_none(), "a newer declaration must go through the slow path");
+    }
+
+    #[test]
+    fn fast_path_requires_an_exact_entry_for_a_resolutions_override() {
+        // `resolutions` forces a version; the winner rule must not substitute a higher one.
+        let cache = tempfile::tempdir().unwrap();
+        let lock = lock_with(&[("g:a:2.0", &[])]);
+        touch_jar(cache.path(), "g:a:2.0");
+        let declared = BTreeMap::from([("g:a".to_string(), "1.0".to_string())]);
+        let resolutions = BTreeMap::from([("g:a".to_string(), "1.0".to_string())]);
+        let hit = try_resolve_from_lock(&declared, cache.path(), &lock, &HashSet::new(), &resolutions, &[], false).unwrap();
+        assert!(hit.is_none(), "a forced version without its own entry must miss");
+    }
+
+    #[test]
+    fn retain_reachable_drops_entries_no_declaration_reaches() {
+        // After a bump the old winner and anything only it referenced must leave the lock.
+        let mut lock = lock_with(&[
+            ("g:a:2.0", &["g:b:1.0"]),
+            ("g:a:1.0", &["g:old:1.0"]),
+            ("g:b:1.0", &[]),
+            ("g:old:1.0", &[]),
+            ("g:removed:1.0", &[]),
+        ]);
+        let declared = BTreeMap::from([("g:a".to_string(), "2.0".to_string())]);
+        retain_reachable(&mut lock, &declared);
+        let keys: Vec<&String> = lock.dependencies.keys().collect();
+        assert_eq!(keys, vec!["g:a:2.0", "g:b:1.0"], "only the reachable graph stays, got {:?}", keys);
     }
 
     // --- version_compare tests (latest-wins arbitration support, ADR-016) ---

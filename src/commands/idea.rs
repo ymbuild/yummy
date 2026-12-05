@@ -55,17 +55,14 @@ pub fn execute(target: Option<String>, download_sources: bool, json: bool) -> Re
 
     // Download sources if requested (still useful for offline caching).
     //
-    // NOTE: This branch uses `load_lockfile` (not `load_lockfile_checked`), so it
-    // does NOT update `config_hash` when ym.json's dependency fingerprint
-    // changes. To sync the lockfile after editing ym.json, use `ym install`.
+    // Read-only against ym-lock.json (ADR-020): the workspace arbitration runs in memory and
+    // a stale lock is reported, never rewritten. To sync the lockfile after editing ym.json,
+    // use `ym install`.
     if download_sources {
         let jars = if cfg.workspaces.is_some() {
             let ws = WorkspaceGraph::build(&project)?;
             let root_config_path = project.join(config::CONFIG_FILE);
             let root_cfg = config::load_config(&root_config_path)?;
-            let root_registries = root_cfg.registry_entries();
-            let root_resolutions = root_cfg.resolved_resolutions(&root_cfg);
-            let cache_dir = config::maven_cache_dir();
 
             let packages = if let Some(ref target) = target {
                 ws.transitive_closure(target)?
@@ -75,29 +72,22 @@ pub fn execute(target: Option<String>, download_sources: bool, json: bool) -> Re
                 all
             };
 
-            let mut all_module_deps = Vec::new();
-            for pkg_name in &packages {
-                let pkg = ws.get_package(pkg_name).unwrap();
-                let deps = pkg.config.maven_dependencies_with_root(&root_cfg);
-                all_module_deps.push((pkg_name.clone(), deps));
-            }
-
-            let mut resolved = config::load_lockfile(&project)?;
-            let mut exclusions: Vec<String> = root_cfg.exclusions.as_ref().cloned().unwrap_or_default();
-            exclusions.extend(root_cfg.per_dependency_exclusions());
-            exclusions.extend(root_cfg.resolved_exclusions());
-            let per_module_jars = crate::workspace::resolver::resolve_workspace_deps_with_resolutions(
-                &all_module_deps, &cache_dir, &mut resolved, &root_registries, &exclusions, &root_resolutions,
-            )?;
-            // No save_lockfile — `ymc idea --download-sources` is an executive
-            // command (read-only against ym-lock.json, ADR-020). Source URLs
-            // are discovered on next install/build naturally; persisting them
-            // here would either fight the workspace-child guard or pollute the
-            // workspace lockfile from a non-declarative entry point.
+            // The arbitration always covers the whole workspace (ADR-028); the target only
+            // selects whose jars to fetch sources for.
+            let mut all_packages = ws.all_packages();
+            all_packages.sort();
+            let closure_cache: std::collections::HashMap<String, Vec<String>> = all_packages
+                .iter()
+                .map(|name| (name.clone(), ws.transitive_closure(name).unwrap_or_default()))
+                .collect();
+            let per_module_jars = crate::workspace::lock_resolution::resolve_workspace(
+                &project, &root_cfg, &ws, &all_packages, &closure_cache,
+            )?
+            .per_module_jars;
 
             let mut all_jars: Vec<PathBuf> = Vec::new();
-            for jars in per_module_jars.values() {
-                all_jars.extend(jars.clone());
+            for name in &packages {
+                all_jars.extend(per_module_jars.get(name).cloned().unwrap_or_default());
             }
             all_jars.sort();
             all_jars.dedup();
@@ -203,52 +193,35 @@ fn execute_json(
 }
 
 /// Builds per-module dependency models for `ymc idea --json` (IDEA plugin
-/// External System sync). This is a **read-only** lockfile path: it uses
-/// `load_lockfile` (not `load_lockfile_checked`), so it never updates
-/// `config_hash` when ym.json's dependency fingerprint changes. To sync the
+/// External System sync). This is a **read-only** lockfile path: the workspace
+/// arbitration runs in memory and ym-lock.json is never written here. To sync the
 /// lockfile after editing ym.json by hand, use `ym install`.
 fn build_modules_workspace(
     root: &Path,
     packages: &[String],
     ws: &WorkspaceGraph,
 ) -> Result<Vec<IdeaModuleModel>> {
-    use crate::workspace::resolver;
 
     // Pre-load root config ONCE
     let root_config_path = root.join(config::CONFIG_FILE);
     let root_cfg = config::load_config(&root_config_path)?;
-    let root_registries = root_cfg.registry_entries();
-    let root_resolutions = root_cfg.resolved_resolutions(&root_cfg);
-    let cache_dir = config::maven_cache_dir();
 
     eprintln!("  Scanning {} modules...", packages.len());
 
-    // Collect all module deps for single-pass workspace resolution
-    let mut all_module_deps: Vec<(String, std::collections::BTreeMap<String, String>)> = Vec::new();
-    for pkg_name in packages {
-        let pkg = ws.get_package(pkg_name).unwrap();
-        let deps = pkg.config.maven_dependencies_with_root(&root_cfg);
-        all_module_deps.push((pkg_name.clone(), deps));
-    }
-
-    let unique_dep_count: usize = {
-        let mut all_keys = std::collections::BTreeSet::new();
-        for (_, deps) in &all_module_deps {
-            all_keys.extend(deps.keys().cloned());
-        }
-        all_keys.len()
-    };
-    eprintln!("  Resolving {} artifacts...", unique_dep_count);
-
-    // Single-pass resolution: merge all deps → resolve + download → distribute per-module
-    let mut resolved = config::load_lockfile(root)?;
-    let exclusions: Vec<String> = root_cfg.exclusions.as_ref().cloned().unwrap_or_default();
-    let per_module_jars = resolver::resolve_workspace_deps_with_resolutions(
-        &all_module_deps, &cache_dir, &mut resolved, &root_registries, &exclusions, &root_resolutions,
-    )?;
-    // No save_lockfile — `ymc idea --json` is an executive read-only path
-    // (ADR-020). The lockfile is the source-of-truth for IDEA imports, not
-    // an output of this command.
+    // Single-pass resolution on the one workspace arbitration (ADR-028): it always covers the
+    // whole workspace, `packages` only selects which modules get a model. Read-only against
+    // ym-lock.json — `ymc idea --json` is an executive path (ADR-020).
+    let mut all_packages = ws.all_packages();
+    all_packages.sort();
+    let closure_cache: std::collections::HashMap<String, Vec<String>> = all_packages
+        .iter()
+        .map(|name| (name.clone(), ws.transitive_closure(name).unwrap_or_default()))
+        .collect();
+    eprintln!("  Resolving dependencies...");
+    let per_module_jars = crate::workspace::lock_resolution::resolve_workspace(
+        root, &root_cfg, ws, &all_packages, &closure_cache,
+    )?
+    .per_module_jars;
 
     eprintln!("  Building project model...");
 

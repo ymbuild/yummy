@@ -79,21 +79,28 @@ pub fn load_lockfile(project: &Path) -> Result<Lockfile> {
 /// Load lockfile, invalidating dependencies if config has changed.
 /// Returns empty deps + new hash when ym.json's dependency-relevant fields changed.
 ///
-/// When `project` is a workspace child, the lockfile is owned by the workspace
-/// root and indexed by the root cfg's fingerprint (which sums every module's
-/// deps). A child cfg only knows its own slice, so its fingerprint is always
-/// different — comparing them would falsely invalidate the lockfile on every
-/// per-module resolve. We therefore skip the freshness check for workspace
-/// children and trust the on-disk lockfile; the workspace root build path is
-/// the sole writer of `config_hash`. See ADR-016 and the partnered guard in
-/// [`save_lockfile`].
+/// The lockfile is owned by the workspace root and indexed by the root cfg's
+/// fingerprint. A workspace child is therefore checked against the **root**
+/// `ym.json`, not against its own cfg (whose fingerprint only covers its own
+/// slice and would falsely invalidate the lock on every per-module resolve,
+/// ADR-020). A stale lock is cleared in memory only; children never write it
+/// (see the partnered guard in [`save_lockfile`], ADR-028).
 pub fn load_lockfile_checked(project: &Path, cfg: &YmConfig) -> Result<Lockfile> {
     let mut lock = load_lockfile(project)?;
-    if is_workspace_child(project) {
-        return Ok(lock);
-    }
-    let current_hash = cfg.dependency_fingerprint();
+    let current_hash = match find_workspace_root(project) {
+        Some(ws_root) if ws_root != project => load_config(&ws_root.join(CONFIG_FILE))?.dependency_fingerprint(),
+        _ => cfg.dependency_fingerprint(),
+    };
     if lock.config_hash != current_hash {
+        if !lock.dependencies.is_empty() && !crate::is_progress_quiet() {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                eprintln!(
+                    "{} ym-lock.json does not match ym.json; resolving from scratch (run `ym install` to refresh it)",
+                    console::style(format!("{:>12}", "warning")).yellow().bold()
+                );
+            });
+        }
         lock.dependencies.clear();
         lock.config_hash = current_hash;
     }
@@ -327,22 +334,42 @@ mod tests {
     }
 
     #[test]
-    fn load_lockfile_checked_keeps_deps_for_workspace_child() {
-        // Comparing the lockfile's root-fingerprint against a child cfg's own
-        // fingerprint would always mismatch and falsely clear deps. The guard
-        // makes load_lockfile_checked behave like load_lockfile for children.
+    fn load_lockfile_checked_keeps_deps_for_workspace_child_when_root_hash_matches() {
+        // The child is checked against the root ym.json's fingerprint (ADR-028): a lock the
+        // root wrote is fresh for every child, although the child's own fingerprint differs.
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         write_workspace(root);
+        let root_cfg = load_config(&root.join(CONFIG_FILE)).unwrap();
 
-        let good = make_lock("root_hash_aaaa", &["com.google.guava:guava:33.4.0"]);
+        let good = make_lock(&root_cfg.dependency_fingerprint(), &["com.google.guava:guava:33.4.0"]);
         save_lockfile(root, &good).unwrap();
 
         let child_path = root.join("child");
         let child_cfg = load_config(&child_path.join(CONFIG_FILE)).unwrap();
+        assert_ne!(child_cfg.dependency_fingerprint(), root_cfg.dependency_fingerprint());
         let loaded = load_lockfile_checked(&child_path, &child_cfg).unwrap();
-        assert_eq!(loaded.config_hash, "root_hash_aaaa");
+        assert_eq!(loaded.config_hash, root_cfg.dependency_fingerprint());
         assert_eq!(loaded.dependencies.len(), 1);
+    }
+
+    #[test]
+    fn load_lockfile_checked_clears_a_stale_lock_for_workspace_child() {
+        // A lock whose hash is not the root fingerprint predates the current root ym.json; a
+        // child must not follow its winners (ADR-028). The file itself is left alone.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_workspace(root);
+
+        let stale = make_lock("root_hash_from_an_older_ym_json", &["com.google.guava:guava:33.4.0"]);
+        save_lockfile(root, &stale).unwrap();
+        let on_disk_before = fs::read_to_string(lockfile_path(root)).unwrap();
+
+        let child_path = root.join("child");
+        let child_cfg = load_config(&child_path.join(CONFIG_FILE)).unwrap();
+        let loaded = load_lockfile_checked(&child_path, &child_cfg).unwrap();
+        assert!(loaded.dependencies.is_empty(), "stale lock must not be trusted by a child");
+        assert_eq!(fs::read_to_string(lockfile_path(root)).unwrap(), on_disk_before, "child check is in-memory only");
     }
 
     #[test]
