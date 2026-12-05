@@ -2329,6 +2329,21 @@ fn check_target(
     check_remote_sha1(&t.coord.pom_path(cache_dir), &pom_url, client, creds)
 }
 
+/// Artifacts validated against their registry earlier in this process, keyed by registry URL and
+/// versioned coordinate. A build must see one consistent registry snapshot, and the per-module
+/// resolutions of a fat-jar closure walk the same private-registry artifacts hundreds of times
+/// (662 modules × ~240 artifacts × jar + pom on jarvis-resource), so each artifact is validated
+/// once and the rest of the build stays off the network. Mismatches are not recorded: the slow
+/// path re-downloads them and the next check must look again. Unreachable registries are
+/// recorded: the first call already degraded to the cache, and retrying hundreds of times only
+/// multiplies the timeouts.
+static SHA1_VALIDATED: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
+
+fn sha1_validation_memo_key(target: &ValidationTarget) -> String {
+    format!("{}|{}", target.registry_url, target.coord.versioned_key())
+}
+
 /// Validate locally cached JARs and POMs against registry-provided
 /// `.sha1` files.
 ///
@@ -2339,7 +2354,11 @@ fn check_target(
 fn validate_sha1_remote(targets: &[ValidationTarget], cache_dir: &Path) -> Vec<MavenCoord> {
     use rayon::prelude::*;
 
-    if targets.is_empty() {
+    let pending: Vec<&ValidationTarget> = {
+        let validated = SHA1_VALIDATED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        targets.iter().filter(|t| !validated.contains(&sha1_validation_memo_key(t))).collect()
+    };
+    if pending.is_empty() {
         return Vec::new();
     }
 
@@ -2349,7 +2368,7 @@ fn validate_sha1_remote(targets: &[ValidationTarget], cache_dir: &Path) -> Vec<M
     // Resolve credentials once per unique registry URL. Typical cardinality
     // is 1–3, so a linear-scan Vec is both faster and simpler than a hasher.
     let mut creds_by_registry: Vec<(&str, Option<(String, String)>)> = Vec::new();
-    for t in targets {
+    for t in &pending {
         if !creds_by_registry.iter().any(|(u, _)| *u == t.registry_url) {
             creds_by_registry.push((
                 t.registry_url.as_str(),
@@ -2366,39 +2385,51 @@ fn validate_sha1_remote(targets: &[ValidationTarget], cache_dir: &Path) -> Vec<M
 
     // Every target is checked (no early abort): the caller must purge each
     // republished artifact (ADR-017 fix ②), and missing one would leave a
-    // torn cache. Each thread accumulates `(mismatched_coords, net_errors)`.
-    let (mismatched, network_errors) = pool.install(|| {
-        targets
+    // torn cache. Each thread accumulates `(mismatched_coords, net_errors,
+    // settled_memo_keys)`.
+    let (mismatched, network_errors, settled) = pool.install(|| {
+        pending
             .par_iter()
             .fold(
-                || (Vec::<MavenCoord>::new(), 0usize),
-                |(mut m, n), t| {
+                || (Vec::<MavenCoord>::new(), 0usize, Vec::<String>::new()),
+                |(mut m, n, mut settled), t| {
                     let creds = lookup_creds(&t.registry_url);
                     match check_target(t, cache_dir, client, creds) {
-                        Sha1CheckResult::Match => (m, n),
+                        Sha1CheckResult::Match => {
+                            settled.push(sha1_validation_memo_key(t));
+                            (m, n, settled)
+                        }
                         Sha1CheckResult::Mismatch => {
                             m.push(t.coord.clone());
-                            (m, n)
+                            (m, n, settled)
                         }
-                        Sha1CheckResult::NetworkError => (m, n + 1),
+                        Sha1CheckResult::NetworkError => {
+                            settled.push(sha1_validation_memo_key(t));
+                            (m, n + 1, settled)
+                        }
                     }
                 },
             )
             .reduce(
-                || (Vec::new(), 0usize),
-                |(mut m1, n1), (m2, n2)| {
+                || (Vec::new(), 0usize, Vec::new()),
+                |(mut m1, n1, mut s1), (m2, n2, s2)| {
                     m1.extend(m2);
-                    (m1, n1 + n2)
+                    s1.extend(s2);
+                    (m1, n1 + n2, s1)
                 },
             )
     });
+    SHA1_VALIDATED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .extend(settled);
 
     if !mismatched.is_empty() {
         return mismatched;
     }
 
     if network_errors > 0 && !crate::is_progress_quiet() {
-        let total = targets.len();
+        let total = pending.len();
         if network_errors == total {
             eprintln!(
                 "  {} offline mode, using cache (may be stale)",
@@ -3496,6 +3527,40 @@ mod tests {
         let result = try_resolve_from_lock(&deps, Path::new("/tmp/cache"), &lock, &HashSet::new(), &BTreeMap::new(), &[], false);
         // Empty lock returns Ok(None)
         assert!(result.unwrap().is_none());
+    }
+
+    /// ADR-026: an artifact validated against its registry once in this process is not fetched
+    /// again. The per-module resolutions of a fat-jar closure would otherwise re-check the same
+    /// private-registry artifacts hundreds of times.
+    #[test]
+    fn validate_sha1_remote_checks_each_artifact_once_per_process() {
+        let cache = std::env::temp_dir().join(format!("ym_sha1_memo_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache);
+        let coord = MavenCoord::parse("com.example:memo", "1.0").unwrap();
+        let jar_path = coord.jar_path(&cache);
+        let pom_path = coord.pom_path(&cache);
+        std::fs::create_dir_all(jar_path.parent().unwrap()).unwrap();
+        std::fs::write(&jar_path, b"jar bytes").unwrap();
+        std::fs::write(&pom_path, b"<project/>").unwrap();
+
+        let mut server = mockito::Server::new();
+        let jar_mock = server.mock("GET", "/com/example/memo/1.0/memo-1.0.jar.sha1")
+            .with_status(200)
+            .with_body(compute_sha1_file(&jar_path).unwrap())
+            .expect(1)
+            .create();
+        let pom_mock = server.mock("GET", "/com/example/memo/1.0/memo-1.0.pom.sha1")
+            .with_status(200)
+            .with_body(compute_sha1_file(&pom_path).unwrap())
+            .expect(1)
+            .create();
+        let target = ValidationTarget { coord, registry_url: server.url() };
+
+        assert!(validate_sha1_remote(std::slice::from_ref(&target), &cache).is_empty(), "matching sha1 is not a mismatch");
+        assert!(validate_sha1_remote(std::slice::from_ref(&target), &cache).is_empty(), "second call must be answered from the memo");
+        jar_mock.assert();
+        pom_mock.assert();
+        let _ = std::fs::remove_dir_all(&cache);
     }
 
     #[test]
