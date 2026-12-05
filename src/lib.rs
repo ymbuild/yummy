@@ -787,9 +787,11 @@ fn dispatch_ymc(cli: YmcCli) -> Result<()> {
 
     match cli.command {
         YmcCommands::Build { targets, parallel, profile, verbose, clean, output, keep_going, strict, frozen_lockfile } => {
-            if let Some(n) = parallel {
-                commands::build::set_parallelism(n);
-            }
+            // Always build the global pool here so its stack size applies; rayon's implicit pool
+            // would use 2 MiB stacks.
+            commands::build::set_parallelism(parallel.unwrap_or_else(|| {
+                std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
+            }));
             if clean {
                 commands::clean::execute()?;
             }
