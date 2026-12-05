@@ -990,28 +990,59 @@ fn build_workspace(root: &Path, root_cfg: &YmConfig, targets: &[String], package
 
             // Package workspace modules as thin JARs (like Gradle's jar task).
             // This avoids class/resource duplication between BOOT-INF/classes/ and BOOT-INF/lib/.
+            // Each module's jar depends only on that module's out/classes, so the closure is packaged
+            // on the rayon pool: serially, a closure of several hundred modules kept a CI build
+            // in this loop for minutes after the last module had compiled.
             let effective_version = pkg.config.version.as_deref()
                 .or(root_cfg.version.as_deref())
                 .unwrap_or("0.0.0");
-            for pkg_name in &closure {
-                let p = ws.get_package(pkg_name).unwrap();
-                if pkg_name != *jar_target {
-                    let thin_jar = package_thin_jar(&p.path, &p.config, effective_version)?;
-                    all_deps.push(thin_jar);
-                }
-            }
+            let thin_start = Instant::now();
+            let thin_jars: Vec<PathBuf> = closure
+                .par_iter()
+                .filter(|pkg_name| pkg_name.as_str() != *jar_target)
+                .map(|pkg_name| {
+                    let p = ws.get_package(pkg_name).unwrap();
+                    package_thin_jar(&p.path, &p.config, effective_version)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            println!(
+                "{} {} thin JARs for {} {:>10}",
+                style(format!("{:>12}", "Packaging")).green().bold(),
+                thin_jars.len(),
+                jar_target,
+                style(format!("{:.0}ms", thin_start.elapsed().as_millis())).dim()
+            );
+            all_deps.extend(thin_jars);
 
-            // Resolve all workspace modules' external Maven deps
+            // Resolve every closure module's external Maven deps (compile + runtime scope). Each call
+            // walks that module's POM tree from the local caches, which takes a few hundred
+            // milliseconds; done one module after another this was the longest stretch of a
+            // fat-jar build with several hundred modules, so the modules are resolved on the rayon
+            // pool. Order does not matter: all_deps is sorted and deduplicated below.
+            let resolve_start = Instant::now();
             crate::RESOLVER_QUIET.store(true, std::sync::atomic::Ordering::Relaxed);
-            for pkg_name in &closure {
-                let p = ws.get_package(pkg_name).unwrap();
-                let module_jars = resolve_deps_with_scopes(&p.path, &p.config, &["compile", "runtime"])?;
-                all_deps.extend(module_jars);
-            }
+            let module_jars = closure
+                .par_iter()
+                .map(|pkg_name| {
+                    let p = ws.get_package(pkg_name).unwrap();
+                    resolve_deps_with_scopes(&p.path, &p.config, &["compile", "runtime"])
+                })
+                .collect::<Result<Vec<Vec<PathBuf>>>>();
             // Also resolve the target app module's own Maven deps
-            let runtime_jars = resolve_deps_with_scopes(&pkg.path, &pkg.config, &["compile", "runtime"])?;
+            let closure_resolution = module_jars.and_then(|module_jars| {
+                let app_jars = resolve_deps_with_scopes(&pkg.path, &pkg.config, &["compile", "runtime"])?;
+                Ok((module_jars, app_jars))
+            });
             crate::RESOLVER_QUIET.store(false, std::sync::atomic::Ordering::Relaxed);
-            all_deps.extend(runtime_jars);
+            let (module_jars, app_jars) = closure_resolution?;
+            all_deps.extend(module_jars.into_iter().flatten());
+            all_deps.extend(app_jars);
+            println!(
+                "{} runtime closure of {} modules {:>10}",
+                style(format!("{:>12}", "Resolving")).green().bold(),
+                closure.len(),
+                style(format!("{:.0}ms", resolve_start.elapsed().as_millis())).dim()
+            );
 
             // Collect BOM constraints for version selection during dedup
             let bom_constraints = collect_plugin_managed_versions(&pkg.path, &pkg.config)
